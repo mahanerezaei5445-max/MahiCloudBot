@@ -77,6 +77,30 @@ async def handle_text(
     user = update.effective_user
     mode = context.user_data.get("mode")
 
+    # پاسخ مدیر به مشتری
+    if (
+        user.id == ADMIN_ID
+        and context.user_data.get("reply_to_user")
+    ):
+        target_id = context.user_data["reply_to_user"]
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text="📩 پاسخ پشتیبانی:\n\n" + text
+            )
+            await update.message.reply_text(
+                "✅ پاسخ از طریق ربات برای مشتری ارسال شد."
+            )
+        except Exception as error:
+            logging.exception("Support reply failed")
+            await update.message.reply_text(
+                "❌ ارسال پاسخ ناموفق بود. مشتری باید ربات را Start کرده باشد."
+            )
+
+        context.user_data.pop("reply_to_user", None)
+        return
+
     if text in ["🛒 خرید سرویس | Buy Service", "/buy"]:
         await buy(update, context)
         return
@@ -120,23 +144,37 @@ async def handle_text(
         )
         return
 
+    # ارسال پیام مشتری به مدیر
     if mode == "support":
-        if ADMIN_ID:
-            await context.bot.send_message(
-                ADMIN_ID,
-                f"پیام پشتیبانی از {user.full_name}\n"
-                f"شناسه: {user.id}\n\n{text}"
-            )
+        if not ADMIN_ID:
             await update.message.reply_text(
-                "پیام شما برای پشتیبانی ارسال شد."
+                "تنظیمات مدیر کامل نیست."
             )
-        else:
-            await update.message.reply_text(
-                "پشتیبانی هنوز تنظیم نشده است."
-            )
+            return
+
+        buttons = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "💬 پاسخ به مشتری",
+                    callback_data=f"support_reply_{user.id}"
+                )
+            ]
+        ])
+
+        await context.bot.send_message(
+            ADMIN_ID,
+            f"📩 پیام پشتیبانی از {user.full_name}\n"
+            f"شناسه مشتری: {user.id}\n\n{text}",
+            reply_markup=buttons
+        )
+
+        await update.message.reply_text(
+            "✅ پیام شما برای پشتیبانی ارسال شد."
+        )
         context.user_data.pop("mode", None)
         return
 
+    # ثبت حجم سفارش
     if mode == "amount":
         try:
             amount = int(text)
@@ -178,6 +216,13 @@ async def handle_text(
         "لطفاً از منوی ربات یک گزینه انتخاب کنید.",
         reply_markup=keyboard
     )
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("mode", None)
+    context.user_data.pop("reply_to_user", None)
+    context.user_data.pop("order", None)
+    await update.message.reply_text("عملیات لغو شد.")
 
 
 async def receive_receipt(
@@ -230,17 +275,16 @@ async def receive_receipt(
 
     await context.bot.send_message(
         ADMIN_ID,
-        f"رسید سفارش شماره {order_id}\n"
-        f"کاربر: {user.full_name}\n"
-        f"شناسه: {user.id}\n"
+        f"سفارش شماره {order_id}\n"
+        f"مشتری: {user.full_name}\n"
+        f"شناسه مشتری: {user.id}\n"
         f"حجم: {order['amount']} گیگابایت\n"
         f"مبلغ: {order['total']:,} تومان",
         reply_markup=buttons
     )
 
     await update.message.reply_text(
-        "رسید شما دریافت شد و برای بررسی به پشتیبانی ارسال گردید.\n"
-        "لطفاً منتظر تأیید مدیر بمانید."
+        "رسید شما دریافت شد و برای بررسی ارسال گردید."
     )
 
     context.user_data.pop("mode", None)
@@ -255,18 +299,33 @@ async def admin_callback(
     await query.answer()
 
     if query.from_user.id != ADMIN_ID:
-        await query.edit_message_text(
+        await query.message.reply_text(
             "شما اجازه انجام این کار را ندارید."
         )
         return
 
+    # پاسخ به مشتری پشتیبانی
+    if query.data.startswith("support_reply_"):
+        target_id = int(
+            query.data.replace("support_reply_", "", 1)
+        )
+        context.user_data["reply_to_user"] = target_id
+
+        await query.message.reply_text(
+            f"✍️ پاسخ به مشتری با شناسه {target_id}\n"
+            "حالا پیام خود را بنویسید.\n"
+            "برای لغو از /cancel استفاده کنید."
+        )
+        return
+
+    # تأیید یا رد سفارش
     action, order_id_text = query.data.split("_", 1)
     order_id = int(order_id_text)
     order = orders.get(order_id)
 
     if not order:
-        await query.edit_message_text(
-            "این سفارش پیدا نشد."
+        await query.message.reply_text(
+            "این سفارش پیدا نشد یا قبلاً بررسی شده است."
         )
         return
 
@@ -316,6 +375,7 @@ def main():
     app.add_handler(CommandHandler("profile", handle_text))
     app.add_handler(CommandHandler("support", handle_text))
     app.add_handler(CommandHandler("help", handle_text))
+    app.add_handler(CommandHandler("cancel", cancel))
 
     app.add_handler(
         CallbackQueryHandler(admin_callback)
@@ -340,3 +400,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
