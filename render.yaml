@@ -1,7 +1,19 @@
+
 services:
   - type: worker
-    name: mahicloud-bot
+    name: mahicloudbot
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
-    plan: free
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_ID
+        sync: false
+      - key: DB_PATH
+        value: /var/data/mahi_bot.db
+    disk:
+      name: mahi-data
+      mountPath: /var/data
+      sizeGB: 1
+      
