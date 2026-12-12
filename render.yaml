@@ -1,0 +1,7 @@
+services:
+  - type: worker
+    name: mahicloud-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    plan: free
