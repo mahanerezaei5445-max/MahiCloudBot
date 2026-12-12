@@ -17,164 +17,166 @@ from telegram.ext import (
 
 logging.basicConfig(level=logging.INFO)
 
-TOKEN = os.getenv("BOT_TOKEN")
+TOKEN = (
+    os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("TELEGRAM_TOKEN")
+    or os.getenv("TOKEN")
+)
+
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 PAYMENT_INFO = os.getenv(
     "PAYMENT_INFO",
-    "اطلاعات پرداخت را از پشتیبانی دریافت کنید."
+    "اطلاعات پرداخت هنوز تنظیم نشده است."
 )
 
-SUPPORT = "https://t.me/Mahighermez01"
 PRICE_PER_GB = 15000
+orders = {}
+services = {}
+order_number = 1000
 
-MENU = ReplyKeyboardMarkup(
-    [
-        ["🛒 خرید سرویس", "📦 سرویس‌های من"],
-        ["💰 کیف پول", "👤 پروفایل"],
-        ["🎧 پشتیبانی", "ℹ️ راهنما"],
-    ],
+MENU = [
+    ["🛒 خرید سرویس | Buy Service"],
+    ["📦 سرویس‌های من | My Services"],
+    ["💰 کیف پول | Wallet", "👤 پروفایل | Profile"],
+    ["🆘 پشتیبانی | Support", "ℹ️ راهنما | Help"],
+]
+
+keyboard = ReplyKeyboardMarkup(
+    MENU,
     resize_keyboard=True
 )
-
-orders = {}
-next_order_id = 1
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text(
-        "🌟 به MahiCloud خوش آمدید!\n\n"
-        "برای استفاده از خدمات، یکی از گزینه‌های منو را انتخاب کنید.",
-        reply_markup=MENU
-    )
-
-
-async def support(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🎧 به پشتیبانی MahiCloud خوش آمدید!\n\n"
-        "برای پیگیری سفارش، مشکلات پرداخت یا دریافت راهنمایی "
-        "از طریق لینک زیر با ما در ارتباط باشید.\n\n"
-        f"📩 پشتیبانی:\n{SUPPORT}\n\n"
-        "❤️ ممنون از اعتماد شما"
+        "به MahiCloud خوش آمدید 🌐\n"
+        "Welcome to MahiCloud!\n\n"
+        "از منوی زیر یک گزینه انتخاب کنید.",
+        reply_markup=keyboard
     )
 
 
 async def buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["state"] = "waiting_gb"
+    context.user_data["mode"] = "amount"
     await update.message.reply_text(
-        "🛒 خرید سرویس MahiCloud\n\n"
-        "حجم موردنظر خود را از ۱ تا ۵۰ گیگابایت وارد کنید.\n\n"
-        "💰 قیمت هر گیگابایت: ۱۵,۰۰۰ تومان\n"
-        "♾ مدت اعتبار: نامحدود"
+        "حجم سرویس را به گیگابایت وارد کنید.\n"
+        "حداقل 1 و حداکثر 50 گیگابایت.\n\n"
+        "قیمت هر گیگابایت: ۱۵,۰۰۰ تومان"
     )
 
 
-async def my_services(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "📦 سرویس‌های من\n\n"
-        "در حال حاضر اطلاعات سرویس فعالی برای نمایش وجود ندارد."
-    )
-
-
-async def wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "💰 کیف پول\n\n"
-        "موجودی کیف پول شما در حال حاضر قابل نمایش نیست."
-    )
-
-
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    await update.message.reply_text(
-        "👤 پروفایل شما\n\n"
-        f"نام: {user.first_name}\n"
-        f"شناسه کاربری: {user.id}\n"
-        f"نام کاربری: @{user.username or 'ندارد'}"
-    )
-
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "ℹ️ راهنمای MahiCloud\n\n"
-        "/start - شروع ربات\n"
-        "/buy - خرید سرویس\n"
-        "/myservis - سرویس‌های من\n"
-        "/wallet - کیف پول\n"
-        "/profile - پروفایل\n"
-        "/support - پشتیبانی\n"
-        "/help - راهنما"
-    )
-
-
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global next_order_id
+async def handle_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    global order_number
 
     text = update.message.text
+    user = update.effective_user
+    mode = context.user_data.get("mode")
 
-    if text in ("🛒 خرید سرویس", "خرید سرویس"):
+    if text in ["🛒 خرید سرویس | Buy Service", "/buy"]:
         await buy(update, context)
         return
 
-    if text in ("📦 سرویس‌های من", "سرویس‌های من"):
-        await my_services(update, context)
+    if text in ["📦 سرویس‌های من | My Services", "/myservis"]:
+        user_services = services.get(user.id, [])
+        if not user_services:
+            await update.message.reply_text(
+                "هنوز سرویسی خریداری نکرده‌اید."
+            )
+        else:
+            for service in user_services:
+                await update.message.reply_text(service)
         return
 
-    if text in ("💰 کیف پول", "کیف پول"):
-        await wallet(update, context)
+    if text in ["💰 کیف پول | Wallet", "/wallet"]:
+        await update.message.reply_text(
+            "موجودی کیف پول شما: ۰ تومان"
+        )
         return
 
-    if text in ("👤 پروفایل", "پروفایل"):
-        await profile(update, context)
+    if text in ["👤 پروفایل | Profile", "/profile"]:
+        await update.message.reply_text(
+            f"نام: {user.full_name}\n"
+            f"شناسه کاربری: {user.id}"
+        )
         return
 
-    if text in ("🎧 پشتیبانی", "پشتیبانی"):
-        await support(update, context)
+    if text in ["🆘 پشتیبانی | Support", "/support"]:
+        context.user_data["mode"] = "support"
+        await update.message.reply_text(
+            "پیام خود را برای پشتیبانی ارسال کنید."
+        )
         return
 
-    if text in ("ℹ️ راهنما", "راهنما"):
-        await help_command(update, context)
+    if text in ["ℹ️ راهنما | Help", "/help"]:
+        await update.message.reply_text(
+            "برای خرید سرویس گزینه خرید سرویس را بزنید.\n"
+            "برای مشاهده سرویس‌ها گزینه سرویس‌های من را بزنید.\n"
+            "برای ارتباط با پشتیبانی از گزینه پشتیبانی استفاده کنید."
+        )
         return
 
-    if context.user_data.get("state") == "waiting_gb":
+    if mode == "support":
+        if ADMIN_ID:
+            await context.bot.send_message(
+                ADMIN_ID,
+                f"پیام پشتیبانی از {user.full_name}\n"
+                f"شناسه: {user.id}\n\n{text}"
+            )
+            await update.message.reply_text(
+                "پیام شما برای پشتیبانی ارسال شد."
+            )
+        else:
+            await update.message.reply_text(
+                "پشتیبانی هنوز تنظیم نشده است."
+            )
+        context.user_data.pop("mode", None)
+        return
+
+    if mode == "amount":
         try:
-            gb = int(text)
+            amount = int(text)
         except ValueError:
-            await update.message.reply_text("لطفاً فقط یک عدد وارد کنید.")
+            await update.message.reply_text(
+                "لطفاً فقط عدد وارد کنید."
+            )
             return
 
-        if gb < 1 or gb > 50:
+        if amount < 1 or amount > 50:
             await update.message.reply_text(
                 "حجم باید بین ۱ تا ۵۰ گیگابایت باشد."
             )
             return
 
-        order_id = next_order_id
-        next_order_id += 1
-        amount = gb * PRICE_PER_GB
+        order_number += 1
+        total = amount * PRICE_PER_GB
 
-        orders[order_id] = {
-            "user_id": update.effective_user.id,
-            "gb": gb,
+        context.user_data["order"] = {
+            "id": order_number,
             "amount": amount,
-            "status": "waiting_receipt",
+            "total": total,
         }
-
-        context.user_data["order_id"] = order_id
-        context.user_data["state"] = "waiting_receipt"
+        context.user_data["mode"] = "receipt"
 
         await update.message.reply_text(
-            f"🧾 فاکتور خرید شما\n\n"
-            f"حجم: {gb} گیگابایت\n"
-            f"مبلغ: {amount:,} تومان\n"
-            f"اعتبار: نامحدود\n\n"
-            f"💳 اطلاعات پرداخت:\n{PAYMENT_INFO}\n\n"
-            "پس از پرداخت، تصویر یا فایل رسید را همین‌جا ارسال کنید."
+            f"فاکتور خرید شما:\n\n"
+            f"حجم: {amount} گیگابایت\n"
+            f"قیمت هر گیگ: {PRICE_PER_GB:,} تومان\n"
+            f"مبلغ کل: {total:,} تومان\n"
+            f"مدت اعتبار: نامحدود\n"
+            f"تعداد کاربران: نامحدود\n\n"
+            f"اطلاعات پرداخت:\n{PAYMENT_INFO}\n\n"
+            "پس از پرداخت، تصویر یا فایل رسید را ارسال کنید."
         )
         return
 
     await update.message.reply_text(
-        "لطفاً یکی از گزینه‌های منو را انتخاب کنید.",
-        reply_markup=MENU
+        "لطفاً از منوی ربات یک گزینه انتخاب کنید.",
+        reply_markup=keyboard
     )
 
 
@@ -182,26 +184,30 @@ async def receive_receipt(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-    order_id = context.user_data.get("order_id")
+    user = update.effective_user
 
-    if context.user_data.get("state") != "waiting_receipt" or not order_id:
+    if context.user_data.get("mode") != "receipt":
+        return
+
+    if not ADMIN_ID:
         await update.message.reply_text(
-            "برای ارسال رسید، ابتدا خرید سرویس را انجام دهید."
+            "تنظیمات مدیر کامل نیست."
         )
         return
 
-    if ADMIN_ID == 0:
-        await update.message.reply_text(
-            "پشتیبانی هنوز تنظیم نشده است. لطفاً با پشتیبانی تماس بگیرید."
-        )
-        return
-
-    order = orders.get(order_id)
+    order = context.user_data.get("order")
     if not order:
         await update.message.reply_text(
-            "سفارش پیدا نشد. لطفاً دوباره خرید را شروع کنید."
+            "فاکتور فعالی پیدا نشد. دوباره خرید کنید."
         )
         return
+
+    order_id = order["id"]
+    orders[order_id] = {
+        "user_id": user.id,
+        "amount": order["amount"],
+        "total": order["total"],
+    }
 
     await context.bot.forward_message(
         chat_id=ADMIN_ID,
@@ -209,42 +215,39 @@ async def receive_receipt(
         message_id=update.message.message_id
     )
 
-    keyboard = InlineKeyboardMarkup([
+    buttons = InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 "✅ تأیید پرداخت",
-                callback_data=f"approve:{order_id}"
+                callback_data=f"approve_{order_id}"
             ),
             InlineKeyboardButton(
                 "❌ رد پرداخت",
-                callback_data=f"reject:{order_id}"
+                callback_data=f"reject_{order_id}"
             )
         ]
     ])
 
     await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=(
-            f"🧾 رسید سفارش شماره {order_id}\n"
-            f"کاربر: {order['user_id']}\n"
-            f"حجم: {order['gb']} GB\n"
-            f"مبلغ: {order['amount']:,} تومان"
-        ),
-        reply_markup=keyboard
+        ADMIN_ID,
+        f"رسید سفارش شماره {order_id}\n"
+        f"کاربر: {user.full_name}\n"
+        f"شناسه: {user.id}\n"
+        f"حجم: {order['amount']} گیگابایت\n"
+        f"مبلغ: {order['total']:,} تومان",
+        reply_markup=buttons
     )
-
-    context.user_data["state"] = None
 
     await update.message.reply_text(
-        "✅ رسید پرداخت شما با موفقیت دریافت شد و برای بررسی "
-        "به واحد پشتیبانی MahiCloud ارسال گردید.\n\n"
-        "⏳ لطفاً تا زمان تأیید پرداخت منتظر بمانید. "
-        "نتیجه بررسی از طریق ربات به شما اطلاع داده خواهد شد.",
-        reply_markup=MENU
+        "رسید شما دریافت شد و برای بررسی به پشتیبانی ارسال گردید.\n"
+        "لطفاً منتظر تأیید مدیر بمانید."
     )
 
+    context.user_data.pop("mode", None)
+    context.user_data.pop("order", None)
 
-async def admin_decision(
+
+async def admin_callback(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
@@ -252,61 +255,71 @@ async def admin_decision(
     await query.answer()
 
     if query.from_user.id != ADMIN_ID:
-        await query.edit_message_text("⛔ شما اجازه انجام این کار را ندارید.")
+        await query.edit_message_text(
+            "شما اجازه انجام این کار را ندارید."
+        )
         return
 
-    action, order_id_text = query.data.split(":")
+    action, order_id_text = query.data.split("_", 1)
     order_id = int(order_id_text)
     order = orders.get(order_id)
 
     if not order:
-        await query.edit_message_text("این سفارش پیدا نشد.")
+        await query.edit_message_text(
+            "این سفارش پیدا نشد."
+        )
         return
 
-    if order["status"] != "waiting_receipt":
-        await query.edit_message_text("این سفارش قبلاً بررسی شده است.")
-        return
+    user_id = order["user_id"]
 
     if action == "approve":
-        order["status"] = "approved"
-        message = (
-            "✅ پرداخت شما توسط پشتیبانی تأیید شد.\n"
-            "برای دریافت سرویس با پشتیبانی در ارتباط باشید."
+        service_text = (
+            f"سرویس {order['amount']} گیگابایتی شما تأیید شد.\n"
+            "مدت اعتبار: نامحدود"
         )
-        result = "✅ پرداخت تأیید شد."
-    else:
-        order["status"] = "rejected"
-        message = (
-            "❌ پرداخت شما تأیید نشد.\n"
-            "لطفاً برای پیگیری با پشتیبانی تماس بگیرید."
+        services.setdefault(user_id, []).append(service_text)
+
+        await context.bot.send_message(
+            user_id,
+            "✅ پرداخت شما توسط مدیر تأیید شد.\n"
+            "سرویس شما ثبت شد."
         )
-        result = "❌ پرداخت رد شد."
 
-    await context.bot.send_message(
-        chat_id=order["user_id"],
-        text=message
-    )
-    await query.edit_message_text(result)
+        await query.edit_message_text(
+            f"سفارش {order_id} تأیید شد."
+        )
+
+    elif action == "reject":
+        await context.bot.send_message(
+            user_id,
+            "❌ رسید پرداخت شما تأیید نشد.\n"
+            "برای راهنمایی با پشتیبانی تماس بگیرید."
+        )
+
+        await query.edit_message_text(
+            f"سفارش {order_id} رد شد."
+        )
+
+    orders.pop(order_id, None)
 
 
-async def main():
+def main():
     if not TOKEN:
-        raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
-
-    if ADMIN_ID == 0:
-        raise RuntimeError("ADMIN_ID تنظیم نشده است.")
+        raise RuntimeError("توکن ربات تنظیم نشده است.")
 
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("buy", buy))
-    app.add_handler(CommandHandler("myservis", my_services))
-    app.add_handler(CommandHandler("wallet", wallet))
-    app.add_handler(CommandHandler("profile", profile))
-    app.add_handler(CommandHandler("support", support))
-    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("myservis", handle_text))
+    app.add_handler(CommandHandler("wallet", handle_text))
+    app.add_handler(CommandHandler("profile", handle_text))
+    app.add_handler(CommandHandler("support", handle_text))
+    app.add_handler(CommandHandler("help", handle_text))
 
-    app.add_handler(CallbackQueryHandler(admin_decision))
+    app.add_handler(
+        CallbackQueryHandler(admin_callback)
+    )
 
     app.add_handler(
         MessageHandler(
@@ -316,14 +329,14 @@ async def main():
     )
 
     app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_text
+        )
     )
 
-    print("MahiCloud bot is running...")
     app.run_polling()
 
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
-    
+    main()
