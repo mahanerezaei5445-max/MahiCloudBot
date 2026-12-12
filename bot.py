@@ -1,90 +1,60 @@
 import os
-import re
+import json
+import uuid
 import logging
 import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timezone
+from contextlib import contextmanager
 
-from telegram import (
-    Update,
-    ReplyKeyboardMarkup,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    CopyTextButton,
-)
+import httpx
+from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    ContextTypes,
-    filters,
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ContextTypes, filters,
 )
 
-# =====================================================
-# CONFIG
-# =====================================================
-
-BOT_TOKEN = (
-    os.getenv("TELEGRAM_BOT_TOKEN")
-    or os.getenv("BOT_TOKEN")
-    or ""
-).strip()
-
-ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", os.getenv("ADMIN_ID", ""))
-ADMIN_IDS = {
-    int(item.strip())
-    for item in ADMIN_IDS_RAW.split(",")
-    if item.strip().isdigit()
-}
-
-DB_PATH = os.getenv("DB_PATH", "mahi_bot.db")
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-logger = logging.getLogger("MahiBot")
+# ======================== CONFIG ========================
+BOT_TOKEN = (os.getenv('BOT_TOKEN') or os.getenv('TELEGRAM_BOT_TOKEN') or '').strip()
+ADMIN_IDS = {int(x.strip()) for x in os.getenv('ADMIN_IDS', os.getenv('ADMIN_ID', '')).split(',') if x.strip().isdigit()}
+PANEL_BASE_URL = os.getenv('PANEL_BASE_URL', 'https://panel.nyxcraft.ir/api/v1').strip().rstrip('/')
+PANEL_API_TOKEN = (os.getenv('PANEL_API_TOKEN') or '').strip()
+DB_PATH = os.getenv('DB_PATH', 'mahi_cloud.db')
+PAYMENT_CARD = os.getenv('PAYMENT_CARD', '').strip()
+PAYMENT_NAME = os.getenv('PAYMENT_NAME', '').strip()
+PAYMENT_NOTE = os.getenv('PAYMENT_NOTE', 'پس از واریز، تصویر رسید را همین‌جا ارسال کنید.').strip()
+try:
+    PLAN_PRICES = {int(k): int(v) for k, v in json.loads(os.getenv('PLAN_PRICES', '{}')).items()}
+except Exception:
+    PLAN_PRICES = {}
 
 if not BOT_TOKEN:
-    raise RuntimeError("متغیر BOT_TOKEN یا TELEGRAM_BOT_TOKEN تنظیم نشده است.")
+    raise RuntimeError('BOT_TOKEN تنظیم نشده است.')
 if not ADMIN_IDS:
-    raise RuntimeError("متغیر ADMIN_ID یا ADMIN_IDS تنظیم نشده است.")
+    raise RuntimeError('ADMIN_IDS تنظیم نشده است؛ شناسه عددی مدیر را وارد کنید.')
+if not PANEL_API_TOKEN:
+    raise RuntimeError('PANEL_API_TOKEN تنظیم نشده است؛ توکن API پنل را در متغیر محیطی قرار دهید.')
 
-# مقادیر نمایشی و ساختگی؛ اطلاعات پرداخت واقعی نیستند.
-DEMO_CARD = "0000-0000-0000-0000"
-DEMO_RIAL = "100000"
-DEMO_TOMAN = "10000"
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+log = logging.getLogger('mahi-cloud')
 
-MENU_PROFILE = "👤 حساب کاربری"
-MENU_SUPPORT = "🎫 پشتیبانی"
-MENU_INFO = "📖 راهنما"
-MENU_REQUEST = "📝 ثبت درخواست آزمایشی"
-MENU_SAMPLE = "💳 اطلاعات نمونه"
-MENU_HOME = "🏠 منوی اصلی"
-MENU_CANCEL = "❌ لغو"
-
-MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    [
-        [MENU_PROFILE],
-        [MENU_SUPPORT, MENU_INFO],
-        [MENU_REQUEST, MENU_SAMPLE],
-        [MENU_CANCEL],
-    ],
+BTN_BUY = '🛒 خرید VPN'
+BTN_ACCOUNT = '👤 سرویس‌های من'
+BTN_SUPPORT = '🎧 پشتیبانی'
+BTN_HELP = '📖 راهنما'
+BTN_CANCEL = '❌ لغو'
+KEYBOARD = ReplyKeyboardMarkup(
+    [[BTN_BUY, BTN_ACCOUNT], [BTN_SUPPORT, BTN_HELP], [BTN_CANCEL]],
     resize_keyboard=True,
 )
 
-# =====================================================
-# DATABASE
-# =====================================================
-
+# ======================== DATABASE ========================
 @contextmanager
-def database():
+def db_conn():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA foreign_keys=ON")
         yield conn
         conn.commit()
     except Exception:
@@ -94,755 +64,402 @@ def database():
         conn.close()
 
 
-def now_text():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
 def init_db():
-    with database() as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                joined_at TEXT NOT NULL,
-                blocked INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS tickets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                status TEXT NOT NULL DEFAULT 'open',
-                created_at TEXT NOT NULL,
-                closed_at TEXT
-            )
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ticket_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                sender TEXT NOT NULL,
-                message TEXT,
-                file_id TEXT,
-                file_type TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
-            )
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                description TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL,
-                reviewed_at TEXT
-            )
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS admin_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                admin_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-        db.execute("CREATE INDEX IF NOT EXISTS idx_ticket_user ON tickets(user_id)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_message_ticket ON messages(ticket_id)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_request_user ON requests(user_id)")
+    with db_conn() as db:
+        db.execute('''CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            plan_id INTEGER NOT NULL,
+            plan_name TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            username TEXT NOT NULL,
+            receipt_file_id TEXT,
+            status TEXT NOT NULL DEFAULT 'awaiting_receipt',
+            panel_user_id INTEGER,
+            subscription_url TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )''')
+        db.execute('CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)')
 
 
-def is_admin(user_id):
-    return user_id in ADMIN_IDS
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
-def log_admin(admin_id, action):
-    with database() as db:
-        db.execute(
-            "INSERT INTO admin_logs(admin_id, action, created_at) VALUES (?, ?, ?)",
-            (admin_id, action, now_text()),
-        )
-
-
-def register_user(user):
-    with database() as db:
-        db.execute("""
-            INSERT INTO users(user_id, username, first_name, joined_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                username=excluded.username,
-                first_name=excluded.first_name
-        """, (user.id, user.username or "", user.first_name or "", now_text()))
-
-
-def get_user(user_id):
-    with database() as db:
-        return db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
-
-
-def is_blocked(user_id):
-    user = get_user(user_id)
-    return bool(user and user["blocked"])
-
-
-def set_blocked(user_id, blocked):
-    with database() as db:
-        db.execute(
-            "UPDATE users SET blocked=? WHERE user_id=?",
-            (int(blocked), user_id),
-        )
-
-
-# =====================================================
-# TICKETS AND MESSAGES
-# =====================================================
-
-def get_ticket(ticket_id):
-    with database() as db:
-        return db.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
-
-
-def get_open_ticket(user_id):
-    with database() as db:
-        return db.execute("""
-            SELECT * FROM tickets
-            WHERE user_id=? AND status='open'
-            ORDER BY id DESC LIMIT 1
-        """, (user_id,)).fetchone()
-
-
-def create_ticket(user_id):
-    # BEGIN IMMEDIATE prevents two simultaneous updates creating duplicate open tickets.
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        existing = db.execute("""
-            SELECT id FROM tickets
-            WHERE user_id=? AND status='open'
-            ORDER BY id DESC LIMIT 1
-        """, (user_id,)).fetchone()
-        if existing:
-            return existing["id"]
-        cur = db.execute(
-            "INSERT INTO tickets(user_id, status, created_at) VALUES (?, 'open', ?)",
-            (user_id, now_text()),
-        )
+def create_order(user_id, plan_id, plan_name, amount, username):
+    with db_conn() as db:
+        cur = db.execute('''INSERT INTO orders(user_id, plan_id, plan_name, amount, username, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?)''',
+            (user_id, plan_id, plan_name, amount, username, now(), now()))
         return cur.lastrowid
 
 
-def set_ticket_status(ticket_id, status):
-    with database() as db:
-        if status == "closed":
-            db.execute("""
-                UPDATE tickets SET status='closed', closed_at=?
-                WHERE id=? AND status='open'
-            """, (now_text(), ticket_id))
-        else:
-            db.execute("""
-                UPDATE tickets SET status='open', closed_at=NULL
-                WHERE id=? AND status='closed'
-            """, (ticket_id,))
+def get_order(order_id):
+    with db_conn() as db:
+        return db.execute('SELECT * FROM orders WHERE id=?', (order_id,)).fetchone()
 
 
-def get_open_tickets():
-    with database() as db:
-        return db.execute("""
-            SELECT t.*, u.username, u.first_name
-            FROM tickets t
-            LEFT JOIN users u ON u.user_id=t.user_id
-            WHERE t.status='open'
-            ORDER BY t.created_at DESC LIMIT 50
-        """).fetchall()
+def set_receipt(order_id, file_id):
+    with db_conn() as db:
+        db.execute("UPDATE orders SET receipt_file_id=?, status='pending_review', updated_at=? WHERE id=? AND status='awaiting_receipt'", (file_id, now(), order_id))
 
 
-def get_ticket_history(ticket_id):
-    with database() as db:
-        return db.execute(
-            "SELECT * FROM messages WHERE ticket_id=? ORDER BY id ASC",
-            (ticket_id,),
-        ).fetchall()
+def claim_order(order_id):
+    with db_conn() as db:
+        cur = db.execute("UPDATE orders SET status='processing', updated_at=? WHERE id=? AND status='pending_review'", (now(), order_id))
+        return cur.rowcount == 1
 
 
-def save_message(ticket_id, user_id, sender, message=None, file_id=None, file_type=None):
-    with database() as db:
-        db.execute("""
-            INSERT INTO messages(
-                ticket_id, user_id, sender, message, file_id, file_type, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (ticket_id, user_id, sender, message, file_id, file_type, now_text()))
+def finish_order(order_id, status, panel_user_id=None, subscription_url=None):
+    with db_conn() as db:
+        db.execute('UPDATE orders SET status=?, panel_user_id=?, subscription_url=?, updated_at=? WHERE id=?',
+                   (status, panel_user_id, subscription_url, now(), order_id))
+
+# ======================== PANEL API ========================
+class PanelAPIError(Exception):
+    pass
 
 
-def get_message_content(message):
-    if message.text:
-        return message.text, None, None
-    if message.photo:
-        return message.caption or "تصویر", message.photo[-1].file_id, "photo"
-    if message.document:
-        return message.caption or "فایل", message.document.file_id, "document"
-    if message.video:
-        return message.caption or "ویدیو", message.video.file_id, "video"
-    if message.voice:
-        return message.caption or "پیام صوتی", message.voice.file_id, "voice"
-    if message.audio:
-        return message.caption or "صدا", message.audio.file_id, "audio"
-    if message.animation:
-        return message.caption or "انیمیشن", message.animation.file_id, "animation"
-    if message.video_note:
-        return "ویدیوی گرد", message.video_note.file_id, "video_note"
-    return None, None, None
-
-
-async def send_saved_file(bot, chat_id, file_id, file_type, caption=None):
-    methods = {
-        "photo": bot.send_photo,
-        "document": bot.send_document,
-        "video": bot.send_video,
-        "voice": bot.send_voice,
-        "audio": bot.send_audio,
-        "animation": bot.send_animation,
-    }
-    if file_type == "video_note":
-        return await bot.send_video_note(chat_id=chat_id, video_note=file_id)
-    method = methods.get(file_type)
-    if method:
-        return await method(chat_id=chat_id, **{
-            "photo" if file_type == "photo" else
-            "document" if file_type == "document" else
-            "video" if file_type == "video" else
-            "voice" if file_type == "voice" else
-            "audio" if file_type == "audio" else
-            "animation": file_id
-        }, caption=caption)
-    return None
-
-
-def ticket_keyboard(ticket_id):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📜 تاریخچه", callback_data=f"history:{ticket_id}"),
-            InlineKeyboardButton("🔒 بستن", callback_data=f"close:{ticket_id}"),
-        ],
-        [InlineKeyboardButton("🔓 بازکردن", callback_data=f"reopen:{ticket_id}")],
-    ])
-
-
-def admin_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 آمار", callback_data="stats")],
-        [InlineKeyboardButton("🎫 تیکت‌های باز", callback_data="tickets")],
-        [InlineKeyboardButton("📝 درخواست‌های آزمایشی", callback_data="requests")],
-    ])
-
-
-# =====================================================
-# USER COMMANDS
-# =====================================================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not user or not update.message:
-        return
-    register_user(user)
-    context.user_data.clear()
-    if is_blocked(user.id):
-        await update.message.reply_text("⛔ دسترسی شما محدود شده است.")
-        return
-    await update.message.reply_text(
-        "سلام! به ربات خوش آمدید.\nاز منوی زیر یک گزینه انتخاب کنید.",
-        reply_markup=MAIN_KEYBOARD,
-    )
-
-
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    register_user(user)
-    if is_blocked(user.id):
-        return
-    data = get_user(user.id)
-    with database() as db:
-        ticket_count = db.execute(
-            "SELECT COUNT(*) FROM tickets WHERE user_id=?", (user.id,)
-        ).fetchone()[0]
-        request_count = db.execute(
-            "SELECT COUNT(*) FROM requests WHERE user_id=?", (user.id,)
-        ).fetchone()[0]
-    await update.message.reply_text(
-        "👤 حساب کاربری\n\n"
-        f"شناسه: {data['user_id']}\n"
-        f"نام: {data['first_name'] or 'ثبت نشده'}\n"
-        f"نام کاربری: @{data['username'] or 'ندارد'}\n"
-        f"تعداد تیکت‌ها: {ticket_count}\n"
-        f"تعداد درخواست‌های آزمایشی: {request_count}\n"
-        f"عضویت: {data['joined_at'][:10]}",
-        reply_markup=MAIN_KEYBOARD,
-    )
-
-
-async def guide(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "📖 راهنما\n\n"
-        "• برای ارتباط با پشتیبانی، گزینه 🎫 پشتیبانی را بزنید.\n"
-        "• می‌توانید متن، عکس یا فایل ارسال کنید.\n"
-        "• برای پایان حالت پشتیبانی، /cancel را بفرستید.\n"
-        "• درخواست آزمایشی از بخش مربوط ثبت می‌شود.\n"
-        "• این نسخه به‌تنهایی سرویس VPN یا پرداخت واقعی ایجاد نمی‌کند.",
-        reply_markup=MAIN_KEYBOARD,
-    )
-
-
-async def show_sample_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📋 کپی شماره نمونه", copy_text=CopyTextButton(DEMO_CARD))],
-        [InlineKeyboardButton("📋 کپی مبلغ ریالی نمونه", copy_text=CopyTextButton(DEMO_RIAL))],
-        [InlineKeyboardButton("📋 کپی مبلغ تومانی نمونه", copy_text=CopyTextButton(DEMO_TOMAN))],
-    ])
-    await update.message.reply_text(
-        "💳 اطلاعات نمایشی و ساختگی\n\n"
-        f"شماره نمونه: {DEMO_CARD}\n"
-        f"مبلغ به ریال: {DEMO_RIAL}\n"
-        f"مبلغ به تومان: {DEMO_TOMAN}\n\n"
-        "⚠️ این اطلاعات واقعی نیستند و برای پرداخت استفاده نمی‌شوند.",
-        reply_markup=keyboard,
-    )
-
-
-# =====================================================
-# SUPPORT MODE
-# =====================================================
-
-async def support(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    register_user(user)
-    if is_blocked(user.id):
-        await update.message.reply_text("⛔ دسترسی شما محدود شده است.")
-        return
-    ticket_id = create_ticket(user.id)
-    context.user_data["support_mode"] = True
-    await update.message.reply_text(
-        f"🎫 تیکت شماره {ticket_id} فعال شد.\n"
-        "پیام یا فایل خود را ارسال کنید.\nبرای خروج /cancel را بفرستید."
-                )
-
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["support_mode"] = False
-    context.user_data.pop("request_mode", None)
-    await update.message.reply_text(
-        "عملیات لغو شد.",
-        reply_markup=MAIN_KEYBOARD,
-    )
-
-
-async def receive_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    message = update.message
-    if not user or not message:
-        return
-    register_user(user)
-    if is_blocked(user.id) or not context.user_data.get("support_mode"):
-        return
-
-    ticket = get_open_ticket(user.id)
-    if not ticket:
-        ticket_id = create_ticket(user.id)
-        ticket = get_ticket(ticket_id)
-    ticket_id = ticket["id"]
-
-    body, file_id, file_type = get_message_content(message)
-    if body is None:
-        await message.reply_text("این نوع پیام پشتیبانی نمی‌شود.")
-        return
-
-    save_message(ticket_id, user.id, "user", body, file_id, file_type)
-    admin_text = (
-        "📩 پیام جدید پشتیبانی\n\n"
-        f"🎫 تیکت: {ticket_id}\n"
-        f"👤 کاربر: {user.first_name or 'بدون نام'}\n"
-        f"🆔 شناسه: {user.id}\n"
-        f"💬 پیام:\n{body[:3000]}"
-    )
-
-    delivered = False
-    for admin_id in ADMIN_IDS:
+async def panel_request(method, path, *, payload=None, idempotency_key=None, params=None):
+    headers = {'Authorization': f'Bearer {PANEL_API_TOKEN}', 'Accept': 'application/json'}
+    if payload is not None:
+        headers['Content-Type'] = 'application/json'
+    if idempotency_key:
+        headers['Idempotency-Key'] = idempotency_key
+    url = f'{PANEL_BASE_URL}/{path.lstrip("/")}'
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            response = await client.request(method, url, headers=headers, json=payload, params=params)
+    except httpx.HTTPError as exc:
+        raise PanelAPIError(f'ارتباط با پنل برقرار نشد: {exc}') from exc
+    if response.status_code >= 400:
         try:
-            await context.bot.send_message(
-                chat_id=admin_id,
-                text=admin_text,
-                reply_markup=ticket_keyboard(ticket_id),
-            )
-            if file_id:
-                await send_saved_file(
-                    context.bot, admin_id, file_id, file_type,
-                    caption=f"فایل تیکت {ticket_id}",
-                )
-            delivered = True
-        except TelegramError:
-            logger.exception("Admin notification failed for %s", admin_id)
-
-    await message.reply_text(
-        "✅ پیام شما ثبت و برای مدیر ارسال شد." if delivered
-        else "پیام شما ثبت شد، اما ارسال اعلان به مدیر ناموفق بود."
-    )
+            detail = response.json()
+        except Exception:
+            detail = response.text[:500]
+        raise PanelAPIError(f'خطای پنل ({response.status_code}): {detail}')
+    if not response.content:
+        return {}
+    try:
+        return response.json()
+    except ValueError:
+        return {'raw': response.text}
 
 
-# =====================================================
-# DEMO REQUESTS
-# =====================================================
+async def fetch_plans():
+    result = await panel_request('GET', '/plans', params={'limit': 100})
+    if isinstance(result, dict):
+        return result.get('items', [])
+    if isinstance(result, list):
+        return result
+    return []
 
-async def begin_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["request_mode"] = True
-    context.user_data["support_mode"] = False
+
+def plan_title(plan):
+    return str(plan.get('name') or plan.get('title') or plan.get('remark') or f"پلن {plan.get('id')}")
+
+
+def plan_description(plan):
+    bits = []
+    volume = plan.get('volume')
+    duration = plan.get('duration')
+    if isinstance(volume, (int, float)) and volume > 0:
+        bits.append(f"حجم: {volume / (1024**3):g} گیگابایت")
+    if isinstance(duration, (int, float)) and duration > 0:
+        days = max(1, round(duration / 86400))
+        bits.append(f"مدت: {days} روز")
+    if plan.get('ipLimit'):
+        bits.append(f"محدودیت IP: {plan['ipLimit']}")
+    return ' | '.join(bits) or 'جزئیات طبق پلن پنل'
+
+
+async def create_panel_user(order):
+    payload = {
+        'name': order['username'],
+        'planId': int(order['plan_id']),
+        'contact': {'telegram_id': str(order['user_id'])},
+        'desc': f"Telegram order #{order['id']} | Mahi Cloud",
+        'enable': True,
+    }
+    result = await panel_request('POST', '/users', payload=payload, idempotency_key=f'mahi-order-{order["id"]}')
+    user_id = result.get('id') if isinstance(result, dict) else None
+    sub_url = result.get('subUrl') if isinstance(result, dict) else None
+    if user_id and not sub_url:
+        try:
+            links = await panel_request('GET', f'/users/{user_id}/links')
+            if isinstance(links, dict):
+                sub_url = links.get('subUrl') or links.get('url')
+                if not sub_url and isinstance(links.get('items'), list) and links['items']:
+                    sub_url = links['items'][0].get('url') or links['items'][0].get('link')
+            elif isinstance(links, list) and links:
+                sub_url = links[0].get('url') or links[0].get('link')
+        except PanelAPIError:
+            log.exception('Could not fetch links for panel user %s', user_id)
+    return user_id, sub_url, result
+
+# ======================== USER FLOWS ========================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
     await update.message.reply_text(
-        "شرح درخواست آزمایشی خود را در یک پیام بفرستید.\nبرای لغو /cancel را بفرستید."
+        'سلام 👋 به فروشگاه ماهان کلاد خوش آمدید.\nبرای خرید سرویس از دکمه خرید VPN استفاده کنید.',
+        reply_markup=KEYBOARD,
     )
 
 
-async def save_request(update: Update, context: ContextTypes.DEFAULT_TYPE, description: str):
-    user = update.effective_user
-    with database() as db:
-        cur = db.execute("""
-            INSERT INTO requests(user_id, description, status, created_at)
-            VALUES (?, ?, 'pending', ?)
-        """, (user.id, description[:3000], now_text()))
-        request_id = cur.lastrowid
+async def show_plans(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    await msg.reply_text('در حال دریافت پلن‌های فعال از پنل...')
+    try:
+        plans = await fetch_plans()
+    except PanelAPIError as exc:
+        await msg.reply_text(f'❌ دریافت پلن‌ها ناموفق بود.\n{exc}')
+        return
+    available = [p for p in plans if p.get('id') is not None and int(p['id']) in PLAN_PRICES]
+    if not available:
+        await msg.reply_text('فعلاً پلن قابل فروش تنظیم نشده است. مدیر باید PLAN_PRICES را برای شناسه پلن‌ها تنظیم کند.')
+        return
+    rows = []
+    for plan in available:
+        pid = int(plan['id'])
+        title = plan_title(plan)
+        price = PLAN_PRICES[pid]
+        rows.append([InlineKeyboardButton(f'{title} — {price:,} تومان', callback_data=f'buy:{pid}')])
+    await msg.reply_text('یکی از پلن‌های زیر را انتخاب کنید:', reply_markup=InlineKeyboardMarkup(rows))
 
+
+async def begin_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, plan_id: int):
+    try:
+        plans = await fetch_plans()
+        plan = next((p for p in plans if int(p.get('id', -1)) == plan_id), None)
+    except (PanelAPIError, ValueError) as exc:
+        await update.callback_query.message.reply_text(f'خطا در دریافت پلن: {exc}')
+        return
+    if not plan or plan_id not in PLAN_PRICES:
+        await update.callback_query.message.reply_text('این پلن در حال حاضر قابل خرید نیست.')
+        return
+    context.user_data['buy_plan'] = {'id': plan_id, 'name': plan_title(plan), 'amount': PLAN_PRICES[plan_id]}
+    context.user_data['state'] = 'waiting_username'
+    await update.callback_query.message.reply_text(
+        'برای ساخت سرویس، یک نام کاربری انگلیسی بفرستید (فقط حروف، عدد، نقطه، خط تیره و زیرخط؛ ۳ تا ۳۲ کاراکتر).'
+    )
+
+
+async def process_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    username = update.message.text.strip()
+    if not (3 <= len(username) <= 32 and all(c.isascii() and (c.isalnum() or c in '._-') for c in username)):
+        await update.message.reply_text('نام کاربری معتبر نیست. فقط حروف انگلیسی، عدد، نقطه، خط تیره و زیرخط؛ ۳ تا ۳۲ کاراکتر.')
+        return
+    plan = context.user_data.get('buy_plan')
+    if not plan:
+        context.user_data.clear()
+        await update.message.reply_text('فرایند خرید منقضی شد؛ دوباره خرید VPN را بزنید.', reply_markup=KEYBOARD)
+        return
+    order_id = create_order(update.effective_user.id, plan['id'], plan['name'], plan['amount'], username)
+    context.user_data['order_id'] = order_id
+    context.user_data['state'] = 'waiting_receipt'
+    card_line = f'شماره کارت: {PAYMENT_CARD}\n' if PAYMENT_CARD else 'شماره کارت هنوز توسط مدیر تنظیم نشده است.\n'
+    name_line = f'به نام: {PAYMENT_NAME}\n' if PAYMENT_NAME else ''
     await update.message.reply_text(
-        f"✅ درخواست آزمایشی شماره {request_id} ثبت شد.",
-        reply_markup=MAIN_KEYBOARD,
+        f'🧾 سفارش شماره {order_id} ثبت شد.\n\n'
+        f'پلن: {plan["name"]}\nنام کاربری سرویس: {username}\nمبلغ: {plan["amount"]:,} تومان\n\n'
+        f'{card_line}{name_line}\n{PAYMENT_NOTE}\n\n'
+        'بعد از پرداخت، عکس رسید را ارسال کنید. تا بررسی مدیر، سرویس ساخته نمی‌شود.',
+        reply_markup=KEYBOARD,
     )
 
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ تأیید", callback_data=f"approve:{request_id}"),
-        InlineKeyboardButton("❌ رد", callback_data=f"reject:{request_id}"),
-    ]])
+
+async def process_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    order_id = context.user_data.get('order_id')
+    order = get_order(order_id) if order_id else None
+    if not order or order['user_id'] != update.effective_user.id or order['status'] != 'awaiting_receipt':
+        context.user_data.clear()
+        await update.message.reply_text('سفارش فعالی برای دریافت رسید پیدا نشد.', reply_markup=KEYBOARD)
+        return
+    file_id = update.message.photo[-1].file_id if update.message.photo else update.message.document.file_id if update.message.document else None
+    if not file_id:
+        await update.message.reply_text('لطفاً تصویر رسید یا فایل تصویر را ارسال کنید.')
+        return
+    set_receipt(order_id, file_id)
+    context.user_data.clear()
     text = (
-        f"📝 درخواست آزمایشی شماره {request_id}\n\n"
-        f"نام: {user.full_name}\nشناسه: {user.id}\n"
-        f"نام کاربری: @{user.username or 'ندارد'}\n\n"
-        f"شرح:\n{description[:3000]}"
+        f'🧾 سفارش جدید برای بررسی\nشماره سفارش: {order_id}\nکاربر: {order["user_id"]}\n'
+        f'نام سرویس: {order["username"]}\nپلن: {order["plan_name"]}\nمبلغ: {order["amount"]:,} تومان'
     )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton('✅ تأیید پرداخت و ساخت سرویس', callback_data=f'approve:{order_id}'),
+        InlineKeyboardButton('❌ رد سفارش', callback_data=f'reject:{order_id}'),
+    ]])
     for admin_id in ADMIN_IDS:
         try:
             await context.bot.send_message(admin_id, text, reply_markup=keyboard)
+            await context.bot.send_photo(admin_id, file_id, caption=f'رسید سفارش {order_id}')
         except TelegramError:
-            logger.exception("Request notification failed for %s", admin_id)
+            log.exception('Failed to notify admin %s', admin_id)
+    await update.message.reply_text('✅ رسید دریافت شد. پس از بررسی مدیر، سرویس به‌صورت خودکار ساخته و ارسال می‌شود.', reply_markup=KEYBOARD)
 
 
-# =====================================================
-# ADMIN PANEL / STATS
-# =====================================================
-
-def get_stats():
-    with database() as db:
-        return {
-            "users": db.execute("SELECT COUNT(*) FROM users").fetchone()[0],
-            "blocked": db.execute("SELECT COUNT(*) FROM users WHERE blocked=1").fetchone()[0],
-            "tickets": db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0],
-            "opened": db.execute("SELECT COUNT(*) FROM tickets WHERE status='open'").fetchone()[0],
-            "closed": db.execute("SELECT COUNT(*) FROM tickets WHERE status='closed'").fetchone()[0],
-            "messages": db.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
-            "requests": db.execute("SELECT COUNT(*) FROM requests").fetchone()[0],
-        }
-
-
-async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ دسترسی ندارید.")
-        return
-    await update.message.reply_text("⚙️ پنل مدیریت", reply_markup=admin_keyboard())
-
-
-async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query:
-        return
-    admin_id = query.from_user.id
-    if not is_admin(admin_id):
-        await query.answer("دسترسی ندارید.", show_alert=True)
-        return
-
-    data = query.data or ""
-    await query.answer()
-
-    if data == "stats":
-        s = get_stats()
-        await query.edit_message_text(
-            "📊 آمار ربات\n\n"
-            f"کاربران: {s['users']}\nمسدود: {s['blocked']}\n"
-            f"کل تیکت‌ها: {s['tickets']}\nباز: {s['opened']}\n"
-            f"بسته: {s['closed']}\nپیام‌ها: {s['messages']}\n"
-            f"درخواست‌های آزمایشی: {s['requests']}"
-        )
-        log_admin(admin_id, "view_stats")
-        return
-
-    if data == "tickets":
-        tickets = get_open_tickets()
-        if not tickets:
-            await query.edit_message_text("تیکت بازی وجود ندارد.")
-            return
-        await query.edit_message_text(f"تعداد تیکت‌های باز: {len(tickets)}")
-        for ticket in tickets:
-            label = (
-                f"🎫 تیکت: {ticket['id']}\n"
-                f"🆔 کاربر: {ticket['user_id']}\n"
-                f"👤 نام: {ticket['first_name'] or 'نامشخص'}\n"
-                f"📅 تاریخ: {ticket['created_at'][:16]}"
-            )
-            await context.bot.send_message(
-                chat_id=admin_id, text=label,
-                reply_markup=ticket_keyboard(ticket["id"]),
-            )
-        log_admin(admin_id, "view_tickets")
-        return
-
-    if data == "requests":
-        with database() as db:
-            rows = db.execute("""
-                SELECT id, user_id, description, created_at
-                FROM requests WHERE status='pending'
-                ORDER BY id DESC LIMIT 20
-            """).fetchall()
-        if not rows:
-            await query.edit_message_text("درخواست در انتظار بررسی وجود ندارد.")
-            return
-        await query.edit_message_text(f"درخواست‌های در انتظار: {len(rows)}")
-        for row in rows:
-            keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ تأیید", callback_data=f"approve:{row['id']}"),
-                InlineKeyboardButton("❌ رد", callback_data=f"reject:{row['id']}"),
-            ]])
-            await context.bot.send_message(
-                admin_id,
-                f"📝 درخواست {row['id']}\nکاربر: {row['user_id']}\n\n{row['description'][:2500]}",
-                reply_markup=keyboard,
-            )
-        log_admin(admin_id, "view_requests")
-        return
-
-    match = re.fullmatch(r"(close|reopen|history|approve|reject):(\d+)", data)
-    if not match:
-        return
-
-    action, number = match.group(1), int(match.group(2))
-
-    if action in ("approve", "reject"):
-        new_status = "approved" if action == "approve" else "rejected"
-        with database() as db:
-            cur = db.execute("""
-                UPDATE requests SET status=?, reviewed_at=?
-                WHERE id=? AND status='pending'
-            """, (new_status, now_text(), number))
-            row = db.execute("SELECT user_id FROM requests WHERE id=?", (number,)).fetchone()
-        if cur.rowcount != 1 or not row:
-            await query.edit_message_text("این درخواست پیدا نشد یا قبلاً بررسی شده است.")
-            return
-        await query.edit_message_text(
-            f"{'✅ تأیید' if action == 'approve' else '❌ رد'} درخواست {number} ثبت شد."
-        )
-        try:
-            await context.bot.send_message(
-                row["user_id"],
-                "✅ درخواست آزمایشی شما تأیید شد." if action == "approve"
-                else "❌ درخواست آزمایشی شما رد شد.",
-            )
-        except TelegramError:
-            logger.exception("Request status notification failed")
-        log_admin(admin_id, f"{action}_request:{number}")
-        return
-
-    ticket = get_ticket(number)
-    if not ticket:
-        await query.edit_message_text("تیکت پیدا نشد.")
-        return
-
-    if action == "history":
-        history = get_ticket_history(number)
-        if not history:
-            await query.edit_message_text(f"📜 تاریخچه تیکت {number} خالی است.")
-            return
-        lines = [f"📜 تاریخچه تیکت {number}"]
-        for item in history[-30:]:
-            sender = "کاربر" if item["sender"] == "user" else "مدیر"
-            lines.append(f"\n{sender}: {(item['message'] or item['file_type'] or 'فایل')[:700]}")
-        output = "\n".join(lines)
-        await query.edit_message_text(output[:4000])
-        return
-
-    if action == "close":
-        if ticket["status"] == "closed":
-            await query.edit_message_text("این تیکت قبلاً بسته شده است.")
-            return
-        set_ticket_status(number, "closed")
-        await query.edit_message_text(f"🔒 تیکت {number} بسته شد.")
-        try:
-            await context.bot.send_message(ticket["user_id"], f"تیکت شماره {number} توسط پشتیبانی بسته شد.")
-        except TelegramError:
-            logger.exception("Ticket close notification failed")
-        log_admin(admin_id, f"close_ticket:{number}")
-        return
-
-    if action == "reopen":
-        if ticket["status"] == "open":
-            await query.edit_message_text("این تیکت از قبل باز است.")
-            return
-        set_ticket_status(number, "open")
-        await query.edit_message_text(f"🔓 تیکت {number} دوباره باز شد.")
-        try:
-            await context.bot.send_message(ticket["user_id"], f"تیکت شماره {number} دوباره باز شد. برای ارسال پیام، گزینه پشتیبانی را بزنید.")
-        except TelegramError:
-            logger.exception("Ticket reopen notification failed")
-        log_admin(admin_id, f"reopen_ticket:{number}")
-
-
-# =====================================================
-# ADMIN REPLY / BLOCKING
-# =====================================================
-
-async def reply_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ دسترسی ندارید.")
-        return
-    parts = (update.message.text or "").split(maxsplit=2)
-    if len(parts) < 3 or not parts[1].isdigit():
-        await update.message.reply_text("فرمت صحیح:\n/reply شناسه_کاربر متن پاسخ")
-        return
-    user_id = int(parts[1])
-    reply_text = parts[2]
+async def my_services(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
     try:
-        await context.bot.send_message(user_id, f"💬 پاسخ پشتیبانی:\n\n{reply_text}")
-        await update.message.reply_text("✅ پاسخ ارسال شد.")
-        ticket = get_open_ticket(user_id)
-        if ticket:
-            save_message(ticket["id"], user_id, "admin", reply_text)
-    except TelegramError:
-        logger.exception("Admin reply failed")
-        await update.message.reply_text("❌ ارسال پاسخ انجام نشد.")
-
-
-async def block_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
+        result = await panel_request('GET', '/users', params={'limit': 100, 'contact_telegram_id': str(user_id)})
+    except PanelAPIError as exc:
+        await update.message.reply_text(f'خطا در دریافت سرویس‌ها از پنل:\n{exc}')
         return
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("فرمت: /block شناسه_کاربر")
+    items = result.get('items', []) if isinstance(result, dict) else result if isinstance(result, list) else []
+    if not items:
+        await update.message.reply_text('هنوز سرویسی برای حساب تلگرام شما ثبت نشده است.')
         return
-    user_id = int(context.args[0])
-    set_blocked(user_id, True)
-    log_admin(update.effective_user.id, f"block_user:{user_id}")
-    await update.message.reply_text("✅ کاربر مسدود شد.")
+    lines = ['👤 سرویس‌های شما:']
+    for item in items[:20]:
+        status = 'فعال' if item.get('enable', True) else 'غیرفعال'
+        lines.append(f"\n• {item.get('name', 'بدون نام')} | شناسه: {item.get('id', '-')} | {status}")
+        if item.get('subUrl'):
+            lines.append(f"\nلینک اشتراک: {item['subUrl']}")
+    await update.message.reply_text('\n'.join(lines), disable_web_page_preview=True)
 
 
-async def unblock_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("فرمت: /unblock شناسه_کاربر")
-        return
-    user_id = int(context.args[0])
-    set_blocked(user_id, False)
-    log_admin(update.effective_user.id, f"unblock_user:{user_id}")
-    await update.message.reply_text("✅ مسدودیت کاربر برداشته شد.")
-
-
-# =====================================================
-# TEXT ROUTER
-# =====================================================
-
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.effective_user:
+async def support_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get('state') != 'support':
         return
     user = update.effective_user
-    text = (update.message.text or "").strip()
-    if not text:
-        return
-    register_user(user)
-    if is_blocked(user.id):
-        await update.message.reply_text("⛔ دسترسی شما محدود شده است.")
-        return
+    body = update.message.text or update.message.caption or '[رسانه]'
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(admin_id, f'🎧 پیام پشتیبانی\nکاربر: {user.full_name}\nشناسه: {user.id}\n\n{body[:3000]}\n\nپاسخ: /reply {user.id} متن پاسخ')
+            if update.message.photo:
+                await context.bot.send_photo(admin_id, update.message.photo[-1].file_id)
+            elif update.message.document:
+                await context.bot.send_document(admin_id, update.message.document.file_id)
+        except TelegramError:
+            log.exception('Support delivery failed')
+    await update.message.reply_text('پیام شما برای پشتیبانی ارسال شد.')
 
-    if text == MENU_CANCEL:
-        await cancel(update, context)
+
+async def reply_to_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
         return
-    if text == MENU_HOME:
+    if len(context.args) < 2 or not context.args[0].isdigit():
+        await update.message.reply_text('فرمت: /reply شناسه_کاربر متن پاسخ')
+        return
+    target = int(context.args[0])
+    text = ' '.join(context.args[1:])
+    try:
+        await context.bot.send_message(target, f'📩 پاسخ پشتیبانی:\n\n{text}')
+        await update.message.reply_text('پاسخ ارسال شد.')
+    except TelegramError as exc:
+        await update.message.reply_text(f'ارسال پاسخ ناموفق بود: {exc}')
+
+# ======================== ADMIN CALLBACKS ========================
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ''
+    if data.startswith('buy:'):
+        try:
+            await begin_buy(update, context, int(data.split(':', 1)[1]))
+        except ValueError:
+            await query.message.reply_text('شناسه پلن نامعتبر است.')
+        return
+    if not (data.startswith('approve:') or data.startswith('reject:')):
+        return
+    if query.from_user.id not in ADMIN_IDS:
+        await query.answer('دسترسی ندارید.', show_alert=True)
+        return
+    action, raw_id = data.split(':', 1)
+    if not raw_id.isdigit():
+        return
+    order_id = int(raw_id)
+    order = get_order(order_id)
+    if not order:
+        await query.message.reply_text('سفارش پیدا نشد.')
+        return
+    if action == 'reject':
+        finish_order(order_id, 'rejected')
+        try:
+            await context.bot.send_message(order['user_id'], f'❌ سفارش {order_id} توسط مدیر رد شد. برای پیگیری با پشتیبانی تماس بگیرید.')
+        except TelegramError:
+            pass
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(f'سفارش {order_id} رد شد.')
+        return
+    if not claim_order(order_id):
+        await query.message.reply_text('این سفارش قبلاً بررسی شده یا در حال پردازش است.')
+        return
+    try:
+        fresh_order = get_order(order_id)
+        panel_user_id, sub_url, raw = await create_panel_user(fresh_order)
+        finish_order(order_id, 'completed', panel_user_id, sub_url)
+        delivery = f'🎉 پرداخت سفارش {order_id} تأیید شد و سرویس شما ساخته شد.\nنام کاربری: {order["username"]}\nشناسه پنل: {panel_user_id or "ثبت شد"}'
+        if sub_url:
+            delivery += f'\n\n🔗 لینک اشتراک:\n{sub_url}'
+        else:
+            delivery += '\n\nساخت سرویس موفق بود؛ اما لینک اشتراک از پنل دریافت نشد. با پشتیبانی تماس بگیرید.'
+        await context.bot.send_message(order['user_id'], delivery, disable_web_page_preview=True)
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(f'سفارش {order_id} ساخته شد. شناسه پنل: {panel_user_id}')
+    except Exception as exc:
+        finish_order(order_id, 'pending_review')
+        log.exception('Order approval failed')
+        await query.message.reply_text(f'ساخت سرویس ناموفق بود؛ سفارش برای بررسی باقی ماند.\n{str(exc)[:1500]}')
+
+# ======================== ROUTER ========================
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or '').strip()
+    if text == BTN_BUY:
+        await show_plans(update, context)
+    elif text == BTN_ACCOUNT:
+        await my_services(update, context)
+    elif text == BTN_SUPPORT:
+        context.user_data['state'] = 'support'
+        await update.message.reply_text('پیام خود را بفرستید؛ برای خروج /cancel را ارسال کنید.')
+    elif text == BTN_HELP:
+        await update.message.reply_text('برای خرید، پلن را انتخاب کنید و پس از پرداخت رسید را بفرستید. مدیر پرداخت را بررسی می‌کند و سپس سرویس از پنل ساخته می‌شود.\nبرای پشتیبانی دکمه پشتیبانی را بزنید.')
+    elif text == BTN_CANCEL or text == '/cancel':
         context.user_data.clear()
-        await update.message.reply_text("🏠 منوی اصلی", reply_markup=MAIN_KEYBOARD)
-        return
-
-    if text == MENU_PROFILE:
-        context.user_data.clear()
-        await profile(update, context)
-        return
-    if text == MENU_SUPPORT:
-        context.user_data["request_mode"] = False
-        await support(update, context)
-        return
-    if text == MENU_INFO:
-        context.user_data.clear()
-        await guide(update, context)
-        return
-    if text == MENU_REQUEST:
-        await begin_request(update, context)
-        return
-    if text == MENU_SAMPLE:
-        context.user_data.clear()
-        await show_sample_info(update, context)
-        return
-
-    if context.user_data.get("request_mode"):
-        context.user_data.pop("request_mode", None)
-        await save_request(update, context, text)
-        return
-
-    if context.user_data.get("support_mode"):
-        await receive_support(update, context)
-        return
-
-    await update.message.reply_text(
-        "لطفاً یکی از گزینه‌های منو را انتخاب کنید.",
-        reply_markup=MAIN_KEYBOARD,
-    )
+        await update.message.reply_text('لغو شد.', reply_markup=KEYBOARD)
+    elif context.user_data.get('state') == 'waiting_username':
+        await process_username(update, context)
+    elif context.user_data.get('state') == 'support':
+        await support_message(update, context)
+    else:
+        await update.message.reply_text('از منوی زیر یک گزینه انتخاب کنید.', reply_markup=KEYBOARD)
 
 
-async def handle_nontext_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get("support_mode"):
-        await receive_support(update, context)
+async def media_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get('state') == 'waiting_receipt':
+        await process_receipt(update, context)
+    elif context.user_data.get('state') == 'support':
+        await support_message(update, context)
+
+
+async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.message.reply_text('دسترسی ندارید.')
+        return
+    with db_conn() as db:
+        rows = db.execute('SELECT status, COUNT(*) n FROM orders GROUP BY status').fetchall()
+    stats = '\n'.join(f'{r["status"]}: {r["n"]}' for r in rows) or 'هنوز سفارشی ثبت نشده است.'
+    await update.message.reply_text('پنل مدیریت سفارش‌ها\n\n' + stats + '\n\nبرای پاسخ به کاربر: /reply شناسه متن')
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Unhandled exception while processing update", exc_info=context.error)
+    log.exception('Unhandled bot error', exc_info=context.error)
 
-
-# =====================================================
-# MAIN
-# =====================================================
 
 def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("cancel", cancel))
-    app.add_handler(CommandHandler("admin", admin_panel))
-    app.add_handler(CommandHandler("reply", reply_to_user))
-    app.add_handler(CommandHandler("block", block_user))
-    app.add_handler(CommandHandler("unblock", unblock_user))
-
-    app.add_handler(CallbackQueryHandler(admin_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    app.add_handler(
-        MessageHandler(
-            (filters.PHOTO | filters.Document.ALL | filters.VIDEO |
-             filters.VOICE | filters.AUDIO | filters.ANIMATION | filters.VIDEO_NOTE)
-            & ~filters.COMMAND,
-            handle_nontext_support,
-        )
-    )
-
+    app.add_handler(CommandHandler(    app.add_handler(CommandHandler('cancel', lambda u, c: text_router(u, c)))
+    app.add_handler(CommandHandler('admin', admin))
+    app.add_handler(CommandHandler('reply', reply_to_user))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE | filters.Document.ALL) & ~filters.COMMAND, media_router))
     app.add_error_handler(error_handler)
-    logger.info("Bot is starting")
-    app.run_polling()
+    log.info('Mahi Cloud sales bot is starting')
+    app.run_polling(drop_pending_updates=True)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
