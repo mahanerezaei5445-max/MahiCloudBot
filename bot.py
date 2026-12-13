@@ -406,7 +406,8 @@ async def panel_request(method: str, path: str, **kwargs):
     try:
         return resp.json()
     except ValueError as exc:
-        raise PanelAPIError("پاسخ نامعتبر (غیر JSON) از پنل دریافت شد.") from exc
+        raise PanelAPIError(f"پاسخ نامعتبر (غیر JSON) از پنل دریافت شد: {resp.text[:300]}") from exc
+        
 
 
 async def fetch_plans() -> list[dict]:
