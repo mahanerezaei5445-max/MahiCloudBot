@@ -1,4 +1,3 @@
-
 services:
   - type: worker
     name: mahicloudbot
@@ -8,7 +7,17 @@ services:
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: ADMIN_ID
+      - key: ADMIN_IDS
+        sync: false
+      - key: PANEL_BASE_URL
+        value: https://panel.nyxcraft.ir/api/v1
+      - key: PANEL_API_TOKEN
+        sync: false
+      - key: PLAN_PRICES
+        sync: false
+      - key: PAYMENT_CARD
+        sync: false
+      - key: PAYMENT_NAME
         sync: false
       - key: DB_PATH
         value: /var/data/mahi_bot.db
