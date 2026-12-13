@@ -146,7 +146,7 @@ def _format_time_limit(days: int) -> str:
 
 def _format_user_limit() -> str:
     return "بدون محدودیت"
-    def _get_conn() -> sqlite3.Connection:
+        def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -528,7 +528,7 @@ def resolve_user_service_uid(user_id: int, uid_prefix: str) -> str:
         return str(row["panel_uid"]) if row else clean
 
     return _run_db(_op, commit=False)
-    def _register_uid_ref(context: ContextTypes.DEFAULT_TYPE, panel_uid: str) -> str:
+def _register_uid_ref(context: ContextTypes.DEFAULT_TYPE, panel_uid: str) -> str:
     clean_uid = (panel_uid or "").strip()
     if not clean_uid:
         return ""
@@ -869,7 +869,7 @@ async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: i
             log.warning("Failed to DM user %s for order %s: %s", target_chat_id, order_id, exc)
 
     return True, info
-            def main_reply_keyboard() -> ReplyKeyboardMarkup:
+    def main_reply_keyboard() -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
@@ -1298,10 +1298,14 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await _notify_admins_photo(context, file_id, caption, admin_order_keyboard(oid))
             return
 
+    if state == "entering_custom_gb":
+        await msg.reply_text("ابتدا حجم موردنظر را تایید کنید تا سفارش ایجاد شود و سپس رسید بفرستید.")
+        return
+
     await msg.reply_text(
         "برای ارسال رسید، ابتدا یک پلن یا حجم انتخاب کنید یا از بخش «💰 کیف پول و شارژ» مبلغ شارژ را مشخص کنید."
-)
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    )
+    async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.message
     if not user or not msg or not msg.text:
@@ -1694,4 +1698,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-                
+    
