@@ -143,6 +143,11 @@ def _to_int_id(val) -> int | None:
     return None
 
 
+def _safe_cb_label(text: str, max_len: int = 16) -> str:
+    cleaned = "".join(c for c in (text or "") if c.isascii() and (c.isalnum() or c in "._-"))
+    return (cleaned or "srv")[:max_len]
+
+
 # ======================== DATABASE ========================
 
 def db_conn() -> sqlite3.Connection:
@@ -523,6 +528,13 @@ async def renew_panel_user(order) -> tuple[int | None, str | None, dict]:
     return target_id, sub_url, res if isinstance(res, dict) else {}
     # ======================== USER & ADMIN FLOWS ========================
 
+async def _safe_edit_caption(q, new_caption: str):
+    try:
+        await q.edit_message_caption(caption=new_caption)
+    except TelegramError:
+        log.warning("Could not edit message caption for callback %s", q.data)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
@@ -668,7 +680,7 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         buttons = []
         if o["status"] == "completed" and o["panel_user_id"]:
-            safe_name = str(o["username"]).replace(":", "_")[:24]
+            safe_name = _safe_cb_label(str(o["username"]))
             buttons.append([
                 InlineKeyboardButton(
                     "🔄 تمدید این سرویس",
@@ -719,10 +731,10 @@ async def finalize_order_payment_options(
     from_callback: bool = False,
 ):
     target_msg = update.callback_query.message if from_callback and update.callback_query else update.message
-    if not target_msg or not update.effective_user:
+    user = update.effective_user or (update.callback_query.from_user if update.callback_query else None)
+    if not target_msg or not user:
         return
-    user_id = update.effective_user.id
-    balance = get_wallet_balance(user_id)
+    balance = get_wallet_balance(user.id)
 
     rows = []
     if balance >= amount:
@@ -879,10 +891,10 @@ async def process_custom_topup_amount(update: Update, context: ContextTypes.DEFA
 
 async def start_topup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int):
     msg = update.effective_message
-    if not msg or not update.effective_user:
+    user = update.effective_user or (update.callback_query.from_user if update.callback_query else None)
+    if not msg or not user:
         return
-    user_id = update.effective_user.id
-    topup_id = create_topup(user_id, amount)
+    topup_id = create_topup(user.id, amount)
     context.user_data.clear()
     context.user_data["topup_id"] = topup_id
     context.user_data["state"] = "waiting_topup_receipt"
@@ -1012,7 +1024,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("state")
 
     if state == "waiting_topup_receipt":
-        topup_id = context.user_data.get("topup_id")
+        topup_id = _to_int_id(context.user_data.get("topup_id"))
         topup = get_topup(topup_id) if topup_id else get_user_active_awaiting_topup(user_id)
         if not topup or topup["status"] != "awaiting_receipt":
             await update.message.reply_text("درخواست شارژ فعالی برای ثبت رسید یافت نشد.")
@@ -1026,7 +1038,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    order_id = context.user_data.get("order_id")
+    order_id = _to_int_id(context.user_data.get("order_id"))
     order = get_order(order_id) if order_id else get_user_active_awaiting_order(user_id)
     if not order or order["status"] != "awaiting_receipt":
         await update.message.reply_text(
@@ -1067,6 +1079,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text == BTN_SUPPORT:
         await support_cmd(update, context)
+        if text == BTN_SUPPORT:
+        await support_cmd(update, context)
         return
     if text == BTN_HELP:
         await help_cmd(update, context)
@@ -1098,14 +1112,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await begin_buy(update, context, plan_id)
         return
 
-        if data.startswith("buy:"):
-        plan_id = _to_int_id(data.split(":", 1)[1])
-        if plan_id is not None:
-            await begin_buy(update, context, plan_id)
-        return
-
     if data.startswith("renew_select:"):
-        parts = data.split(":")
+        parts = data.split(":", 2)
         panel_uid = _to_int_id(parts[1]) if len(parts) > 1 else None
         if panel_uid is not None:
             t_name = parts[2] if len(parts) > 2 else str(panel_uid)
@@ -1150,108 +1158,5 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         amt = int(order["amount"])
         if not adjust_wallet_balance(user_id, -amt):
-            await q.message.reply_text("موجودی کیف پول شما کافی نیست.")
-            return
-
-        ok, msg_txt = await fulfill_order_on_panel(context, order_id)
-        if ok:
-            context.user_data.clear()
-            await q.message.reply_text("✅ پرداخت از کیف پول انجام شد و سرویس شما فعال گردید.")
-        else:
-            adjust_wallet_balance(user_id, amt)
-            await q.message.reply_text(
-                f"⚠️ پرداخت انجام شد اما فعال‌سازی در پنل ناموفق بود؛ مبلغ به کیف پول برگشت داده شد.\nعلت: {msg_txt}"
-            )
-        return
-
-    if data.startswith("adm_"):
-        if not is_admin(user_id):
-            await q.message.reply_text("شما دسترسی ادمین ندارید.")
-            return
-
-        parts = data.split(":", 1)
-        if len(parts) != 2:
-            return
-        action, item_id_s = parts
-        item_id = _to_int_id(item_id_s)
-        if item_id is None:
-            return
-
-        if action == "adm_ord_ok":
-            ok, msg_txt = await fulfill_order_on_panel(context, item_id)
-            if ok:
-                await q.edit_message_caption(
-                    caption=(q.message.caption or "") + f"\n\n✅ تایید و فعال شد ({msg_txt})"
-                )
-            else:
-                await q.message.reply_text(f"⚠️ خطا در فعال‌سازی سفارش #{item_id}:\n{msg_txt}")
-            return
-
-        if action == "adm_ord_no":
-            order = get_order(item_id)
-            if order and order["status"] in ("awaiting_receipt", "pending_review"):
-                finish_order(item_id, "rejected")
-                try:
-                    await context.bot.send_message(
-                        chat_id=order["user_id"],
-                        text=f"❌ سفارش شماره {item_id} توسط ادمین رد شد.",
-                    )
-                except TelegramError:
-                    pass
-            await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n❌ رد شد.")
-            return
-
-        if action == "adm_top_ok":
-            topup = get_topup(item_id)
-            if topup and topup["status"] in ("awaiting_receipt", "pending_review"):
-                finish_topup(item_id, "approved")
-                adjust_wallet_balance(topup["user_id"], int(topup["amount"]))
-                try:
-                    await context.bot.send_message(
-                        chat_id=topup["user_id"],
-                        text=f"✅ شارژ کیف پول به مبلغ {topup['amount']:,} تومان تایید و به حساب شما اضافه شد.",
-                    )
-                except TelegramError:
-                    pass
-            await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n✅ شارژ تایید شد.")
-            return
-
-        if action == "adm_top_no":
-            topup = get_topup(item_id)
-            if topup and topup["status"] in ("awaiting_receipt", "pending_review"):
-                finish_topup(item_id, "rejected")
-                try:
-                    await context.bot.send_message(
-                        chat_id=topup["user_id"],
-                        text=f"❌ درخواست شارژ کیف پول شماره {item_id} رد شد.",
-                    )
-                except TelegramError:
-                    pass
-            await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n❌ رد شد.")
-            return
-
-
-def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
-
-    init_db()
-    app = Application.builder().token(BOT_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("support", support_cmd))
-    app.add_handler(CommandHandler("cancel", cancel_flow))
-    app.add_handler(CommandHandler("panel_test", panel_test_cmd))
-
-    app.add_handler(CallbackQueryHandler(handle_callback))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-
-    log.info("Bot started.")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
-
-
-if __name__ == "__main__":
-    main()
-            
+            await q.message.reply_text("
+    
