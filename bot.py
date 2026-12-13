@@ -1,77 +1,95 @@
+
 import os
 import json
-import logging
 import sqlite3
+import logging
 from datetime import datetime, timezone
-from contextlib import contextmanager
 
 import httpx
 from telegram import (
     Update,
     ReplyKeyboardMarkup,
-    InlineKeyboardMarkup,
     InlineKeyboardButton,
+    InlineKeyboardMarkup,
     CopyTextButton,
 )
-from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
+    MessageHandler,
     ContextTypes,
     filters,
 )
-
-# ======================== CONFIG ========================
-
-BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-
-ADMIN_IDS_RAW = os.getenv("ADMIN_IDS") or os.getenv("ADMIN_ID") or ""
-ADMIN_IDS = {
-    int(x.strip())
-    for x in ADMIN_IDS_RAW.split(",")
-    if x.strip().isdigit()
-}
-
-PANEL_BASE_URL = os.getenv("PANEL_BASE_URL", "https://panel.nyxcraft.ir/api/v1").strip().rstrip("/")
-PANEL_API_TOKEN = (os.getenv("PANEL_API_TOKEN") or "").strip()
-DB_PATH = os.getenv("DB_PATH", "/var/data/mahi_bot.db").strip()
-
-PAYMENT_CARD = os.getenv("PAYMENT_CARD", "").strip()
-PAYMENT_NAME = os.getenv("PAYMENT_NAME", "").strip()
-PAYMENT_NOTE = os.getenv(
-    "PAYMENT_NOTE",
-    "پس از واریز، تصویر رسید را همین‌جا ارسال کنید."
-).strip()
-
-try:
-    PLAN_PRICES = {
-        int(k): int(v)
-        for k, v in json.loads(os.getenv("PLAN_PRICES", "{}")).items()
-    }
-except Exception:
-    PLAN_PRICES = {}
-
-if not BOT_TOKEN:
-    raise RuntimeError("TELEGRAM_BOT_TOKEN یا BOT_TOKEN تنظیم نشده است.")
-if not ADMIN_IDS:
-    raise RuntimeError("ADMIN_IDS یا ADMIN_ID تنظیم نشده است.")
-if not PANEL_API_TOKEN:
-    raise RuntimeError("PANEL_API_TOKEN تنظیم نشده است.")
+from telegram.error import TelegramError
 
 logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-log = logging.getLogger(__name__)
+log = logging.getLogger("MahiCloudBot")
+
+
+def _get_env(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.getenv(name)
+        if val is not None and val.strip() != "":
+            return val.strip()
+    return default
+
+
+def _parse_admin_ids() -> set[int]:
+    raw = _get_env("ADMIN_IDS", "ADMIN_ID", default="")
+    ids: set[int] = set()
+    for part in raw.replace(";", ",").split(","):
+        p = part.strip()
+        if p.isdigit():
+            ids.add(int(p))
+    return ids
+
+
+def _parse_plan_prices() -> dict[int, int]:
+    raw = _get_env("PLAN_PRICES", default="{}")
+    if not raw:
+        return {}
+    if raw.lstrip().startswith("{"):
+        data = json.loads(raw)
+        return {int(k): int(v) for k, v in data.items()}
+    prices: dict[int, int] = {}
+    for item in raw.split(","):
+        if ":" in item:
+            k, v = item.split(":", 1)
+            if k.strip().isdigit() and v.strip().isdigit():
+                prices[int(k.strip())] = int(v.strip())
+    return prices
+
+
+BOT_TOKEN = _get_env("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "TOKEN")
+ADMIN_IDS = _parse_admin_ids()
+
+PANEL_BASE_URL = _get_env(
+    "PANEL_BASE_URL",
+    "NYX_API_URL",
+    default="https://panel.nyxcraft.ir/api/v1",
+).rstrip("/")
+PANEL_API_TOKEN = _get_env("PANEL_API_TOKEN", "NYX_API_KEY")
+
+PLAN_PRICES = _parse_plan_prices()
+DB_PATH = _get_env("DB_PATH", default="bot.db")
+
+PAYMENT_CARD = _get_env("PAYMENT_CARD")
+PAYMENT_NAME = _get_env("PAYMENT_NAME")
+PAYMENT_NOTE = _get_env(
+    "PAYMENT_NOTE",
+    default=_get_env("PAYMENT_INFO", default="پس از واریز، عکس رسید را برای همین ربات بفرستید."),
+)
 
 BTN_BUY = "🛒 خرید VPN"
 BTN_ACCOUNT = "👤 سرویس‌های من"
 BTN_WALLET = "💰 کیف پول"
 BTN_SUPPORT = "🎧 پشتیبانی"
-BTN_HELP = "📖 راهنما"
-BTN_CANCEL = "❌ لغو"
+BTN_HELP = "❓ راهنما"
+BTN_CANCEL = "❌ لغو عملیات"
 
 MENU_BUTTONS = {BTN_BUY, BTN_ACCOUNT, BTN_WALLET, BTN_SUPPORT, BTN_HELP, BTN_CANCEL}
 
@@ -85,98 +103,104 @@ KEYBOARD = ReplyKeyboardMarkup(
 )
 
 
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def is_admin(user_id: int | None) -> bool:
-    return user_id is not None and user_id in ADMIN_IDS
+    return bool(user_id and user_id in ADMIN_IDS)
+
+
+def is_valid_username(username: str) -> bool:
+    return (
+        3 <= len(username) <= 32
+        and all(c.isascii() and (c.isalnum() or c in "._-") for c in username)
+    )
 
 
 # ======================== DATABASE ========================
 
-@contextmanager
-def db_conn():
-    db_dir = os.path.dirname(DB_PATH)
+def db_conn() -> sqlite3.Connection:
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
 
 
 def init_db():
     with db_conn() as db:
-        db.execute("""
+        db.execute(
+            """
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT,
                 full_name TEXT,
                 wallet_balance INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                last_seen_at TEXT NOT NULL
             )
-        """)
-        cols = {row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()}
-        if "wallet_balance" not in cols:
-            db.execute("ALTER TABLE users ADD COLUMN wallet_balance INTEGER NOT NULL DEFAULT 0")
-
-        db.execute("""
+            """
+        )
+        db.execute(
+            """
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                order_type TEXT NOT NULL DEFAULT 'new',
                 user_id INTEGER NOT NULL,
+                order_type TEXT NOT NULL DEFAULT 'new',
+                target_panel_user_id INTEGER,
                 plan_id INTEGER NOT NULL,
                 plan_name TEXT NOT NULL,
                 amount INTEGER NOT NULL,
                 username TEXT NOT NULL,
-                target_panel_user_id INTEGER,
+                status TEXT NOT NULL,
                 receipt_file_id TEXT,
-                status TEXT NOT NULL DEFAULT 'awaiting_receipt',
                 panel_user_id INTEGER,
-                subscription_url TEXT,
+                sub_url TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
-        """)
-        db.execute("""
+            """
+        )
+        db.execute(
+            """
             CREATE TABLE IF NOT EXISTS wallet_topups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 amount INTEGER NOT NULL,
+                status TEXT NOT NULL,
                 receipt_file_id TEXT,
-                status TEXT NOT NULL DEFAULT 'awaiting_receipt',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
-        """)
-        db.execute("CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_topups_user ON wallet_topups(user_id)")
+            """
+        )
+        cols = [r["name"] for r in db.execute("PRAGMA table_info(orders)").fetchall()]
+        if "order_type" not in cols:
+            db.execute("ALTER TABLE orders ADD COLUMN order_type TEXT NOT NULL DEFAULT 'new'")
+        if "target_panel_user_id" not in cols:
+            db.execute("ALTER TABLE orders ADD COLUMN target_panel_user_id INTEGER")
 
 
-def register_user(user):
-    if not user:
+def register_user(tg_user):
+    if not tg_user:
         return
     ts = now_iso()
     with db_conn() as db:
-        db.execute("""
-            INSERT INTO users (user_id, username, full_name, wallet_balance, created_at, updated_at)
+        db.execute(
+            """
+            INSERT INTO users (user_id, username, full_name, wallet_balance, created_at, last_seen_at)
             VALUES (?, ?, ?, 0, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = excluded.username,
                 full_name = excluded.full_name,
-                updated_at = excluded.updated_at
-        """, (user.id, user.username or "", user.full_name or "", ts, ts))
+                last_seen_at = excluded.last_seen_at
+            """,
+            (tg_user.id, tg_user.username, tg_user.full_name, ts, ts),
+        )
 
 
 def get_wallet_balance(user_id: int) -> int:
@@ -186,18 +210,25 @@ def get_wallet_balance(user_id: int) -> int:
 
 
 def adjust_wallet_balance(user_id: int, delta: int) -> bool:
+    ts = now_iso()
     with db_conn() as db:
-        row = db.execute("SELECT wallet_balance FROM users WHERE user_id=?", (user_id,)).fetchone()
-        if not row:
-            return False
-        new_bal = int(row["wallet_balance"]) + delta
-        if new_bal < 0:
-            return False
         db.execute(
-            "UPDATE users SET wallet_balance=?, updated_at=? WHERE user_id=?",
-            (new_bal, now_iso(), user_id),
+            """
+            INSERT INTO users (user_id, wallet_balance, created_at, last_seen_at)
+            VALUES (?, 0, ?, ?)
+            ON CONFLICT(user_id) DO NOTHING
+            """,
+            (user_id, ts, ts),
         )
-        return True
+        cur = db.execute(
+            """
+            UPDATE users
+            SET wallet_balance = wallet_balance + ?, last_seen_at = ?
+            WHERE user_id = ? AND (wallet_balance + ?) >= 0
+            """,
+            (delta, ts, user_id, delta),
+        )
+        return cur.rowcount == 1
 
 
 def create_order(
@@ -208,21 +239,30 @@ def create_order(
     username: str,
     order_type: str = "new",
     target_panel_user_id: int | None = None,
-    status: str = "awaiting_receipt",
 ) -> int:
     ts = now_iso()
     with db_conn() as db:
-        cur = db.execute("""
+        cur = db.execute(
+            """
             INSERT INTO orders (
-                order_type, user_id, plan_id, plan_name, amount, username,
-                target_panel_user_id, status, created_at, updated_at
+                user_id, order_type, target_panel_user_id, plan_id, plan_name,
+                amount, username, status, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            order_type, user_id, plan_id, plan_name, amount, username,
-            target_panel_user_id, status, ts, ts,
-        ))
-        return cur.lastrowid
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?)
+            """,
+            (
+                user_id,
+                order_type,
+                target_panel_user_id,
+                plan_id,
+                plan_name,
+                amount,
+                username,
+                ts,
+                ts,
+            ),
+        )
+        return int(cur.lastrowid)
 
 
 def get_order(order_id: int):
@@ -232,49 +272,69 @@ def get_order(order_id: int):
 
 def get_user_active_awaiting_order(user_id: int):
     with db_conn() as db:
-        return db.execute("""
+        return db.execute(
+            """
             SELECT * FROM orders
             WHERE user_id=? AND status='awaiting_receipt'
             ORDER BY id DESC LIMIT 1
-        """, (user_id,)).fetchone()
+            """,
+            (user_id,),
+        ).fetchone()
 
 
 def set_order_receipt(order_id: int, file_id: str):
     with db_conn() as db:
-        db.execute("""
+        db.execute(
+            """
             UPDATE orders
             SET receipt_file_id=?, status='pending_review', updated_at=?
-            WHERE id=? AND status='awaiting_receipt'
-        """, (file_id, now_iso(), order_id))
+            WHERE id=?
+            """,
+            (file_id, now_iso(), order_id),
+        )
 
 
 def claim_order(order_id: int) -> bool:
     with db_conn() as db:
-        cur = db.execute("""
+        cur = db.execute(
+            """
             UPDATE orders
             SET status='processing', updated_at=?
-            WHERE id=? AND status='pending_review'
-        """, (now_iso(), order_id))
+            WHERE id=? AND status IN ('pending_review', 'awaiting_receipt')
+            """,
+            (now_iso(), order_id),
+        )
         return cur.rowcount == 1
 
 
-def finish_order(order_id: int, status: str, panel_user_id=None, subscription_url=None):
+def finish_order(
+    order_id: int,
+    status: str,
+    panel_user_id: int | None = None,
+    sub_url: str | None = None,
+):
     with db_conn() as db:
-        db.execute("""
+        db.execute(
+            """
             UPDATE orders
-            SET status=?, panel_user_id=?, subscription_url=?, updated_at=?
+            SET status=?, panel_user_id=?, sub_url=?, updated_at=?
             WHERE id=?
-        """, (status, panel_user_id, subscription_url, now_iso(), order_id))
+            """,
+            (status, panel_user_id, sub_url, now_iso(), order_id),
+        )
 
 
 def create_topup(user_id: int, amount: int) -> int:
     ts = now_iso()
     with db_conn() as db:
-        cur = db.execute("""
+        cur = db.execute(
+            """
             INSERT INTO wallet_topups (user_id, amount, status, created_at, updated_at)
             VALUES (?, ?, 'awaiting_receipt', ?, ?)
-        """, (user_id, amount, ts, ts))
-        return cur.lastrowid
+            """,
+            (user_id, amount, ts, ts),
+        )
+        return int(cur.lastrowid)
 
 
 def get_topup(topup_id: int):
@@ -284,29 +344,38 @@ def get_topup(topup_id: int):
 
 def get_user_active_awaiting_topup(user_id: int):
     with db_conn() as db:
-        return db.execute("""
+        return db.execute(
+            """
             SELECT * FROM wallet_topups
             WHERE user_id=? AND status='awaiting_receipt'
             ORDER BY id DESC LIMIT 1
-        """, (user_id,)).fetchone()
+            """,
+            (user_id,),
+        ).fetchone()
 
 
 def set_topup_receipt(topup_id: int, file_id: str):
     with db_conn() as db:
-        db.execute("""
+        db.execute(
+            """
             UPDATE wallet_topups
             SET receipt_file_id=?, status='pending_review', updated_at=?
-            WHERE id=? AND status='awaiting_receipt'
-        """, (file_id, now_iso(), topup_id))
+            WHERE id=?
+            """,
+            (file_id, now_iso(), topup_id),
+        )
 
 
 def finish_topup(topup_id: int, status: str):
     with db_conn() as db:
-        db.execute("""
+        db.execute(
+            """
             UPDATE wallet_topups
             SET status=?, updated_at=?
             WHERE id=?
-        """, (status, now_iso(), topup_id))
+            """,
+            (status, now_iso(), topup_id),
+        )
 
 
 # ======================== PANEL API ========================
@@ -315,140 +384,87 @@ class PanelAPIError(Exception):
     pass
 
 
-async def panel_request(method: str, path: str, *, payload=None, idempotency_key=None, params=None):
-    headers = {
-        "Authorization": f"Bearer {PANEL_API_TOKEN}",
-        "Accept": "application/json",
-    }
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
-
+async def panel_request(method: str, path: str, **kwargs):
+    if not PANEL_API_TOKEN:
+        raise PanelAPIError("توکن پنل (PANEL_API_TOKEN / NYX_API_KEY) تنظیم نشده است.")
+    headers = kwargs.pop("headers", {})
+    headers.setdefault("Authorization", f"Bearer {PANEL_API_TOKEN}")
+    headers.setdefault("Accept", "application/json")
     url = f"{PANEL_BASE_URL}/{path.lstrip('/')}"
-    try:
-        async with httpx.AsyncClient(timeout=25) as client:
-            response = await client.request(
-                method,
-                url,
-                headers=headers,
-                json=payload,
-                params=params,
-            )
-    except httpx.HTTPError as exc:
-        raise PanelAPIError(f"ارتباط با پنل برقرار نشد: {exc}") from exc
 
-    if response.status_code >= 400:
+    async with httpx.AsyncClient(timeout=25.0) as client:
         try:
-            detail = response.json()
-        except Exception:
-            detail = response.text[:500]
-        raise PanelAPIError(f"خطای پنل ({response.status_code}): {detail}")
+            resp = await client.request(method, url, headers=headers, **kwargs)
+        except httpx.HTTPError as exc:
+            raise PanelAPIError(f"خطای ارتباط با پنل: {exc}") from exc
 
-    if not response.content:
+    if resp.status_code >= 400:
+        raise PanelAPIError(f"خطای API پنل ({resp.status_code}): {resp.text[:400]}")
+
+    if not resp.content:
         return {}
     try:
-        return response.json()
-    except ValueError:
-        return {"raw": response.text}
+        return resp.json()
+    except ValueError as exc:
+        raise PanelAPIError("پاسخ نامعتبر (غیر JSON) از پنل دریافت شد.") from exc
 
 
-async def fetch_plans():
-    result = await panel_request("GET", "/plans", params={"limit": 100})
-    if isinstance(result, dict):
-        return result.get("items", [])
-    if isinstance(result, list):
-        return result
-    return []
+async def fetch_plans() -> list[dict]:
+    data = await panel_request("GET", "/plans")
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("items", "plans", "data"):
+            if isinstance(data.get(key), list):
+                return data[key]
+    raise PanelAPIError("ساختار لیست پلن‌ها در پاسخ پنل شناسایی نشد.")
 
 
 def plan_title(plan: dict) -> str:
-    return str(
-        plan.get("name")
-        or plan.get("title")
-        or plan.get("remark")
-        or f"پلن {plan.get('id')}"
-    )
+    name = plan.get("name") or f"پلن {plan.get('id', '')}"
+    days = plan.get("durationDays") or plan.get("days")
+    vol = plan.get("dataLimit") or plan.get("volume")
+    parts = [str(name)]
+    if isinstance(vol, (int, float)) and vol > 0:
+        parts.append(f"{vol / (1024**3):.0f}GB")
+    if isinstance(days, (int, float)) and days > 0:
+        parts.append(f"{int(days)} روز")
+    return " | ".join(parts)
 
 
-def plan_description(plan: dict) -> str:
-    bits = []
-    volume = plan.get("volume")
-    duration = plan.get("duration")
-    if isinstance(volume, (int, float)) and volume > 0:
-        bits.append(f"حجم: {volume / (1024**3):g} گیگابایت")
-    if isinstance(duration, (int, float)) and duration > 0:
-        days = max(1, round(duration / 86400))
-        bits.append(f"مدت: {days} روز")
-    if plan.get("ipLimit"):
-        bits.append(f"محدودیت IP: {plan['ipLimit']}")
-    return " | ".join(bits) or "جزئیات طبق پلن پنل"
-
-
-async def fetch_user_sub_url(panel_user_id) -> str | None:
-    if not panel_user_id:
-        return None
-    try:
-        links = await panel_request("GET", f"/users/{panel_user_id}/links")
-        if isinstance(links, dict):
-            sub_url = links.get("subUrl") or links.get("url")
-            if not sub_url and isinstance(links.get("items"), list) and links["items"]:
-                sub_url = links["items"][0].get("url") or links["items"][0].get("link")
-            return sub_url
-        if isinstance(links, list) and links:
-            return links[0].get("url") or links[0].get("link")
-    except PanelAPIError:
-        log.exception("Could not fetch links for panel user %s", panel_user_id)
-    return None
-
-
-async def create_panel_user(order):
+async def create_panel_user(order) -> tuple[int | None, str | None, dict]:
     payload = {
         "name": order["username"],
         "planId": int(order["plan_id"]),
-        "contact": {"telegram_id": str(order["user_id"])},
-        "desc": f"Telegram order #{order['id']} | MahiCloudBot",
-        "enable": True,
+        "contactTelegramId": str(order["user_id"]),
     }
-    result = await panel_request(
-        "POST",
-        "/users",
-        payload=payload,
-        idempotency_key=f"mahi-order-{order['id']}",
-    )
-    user_id = result.get("id") if isinstance(result, dict) else None
-    sub_url = result.get("subUrl") if isinstance(result, dict) else None
-    if user_id and not sub_url:
-        sub_url = await fetch_user_sub_url(user_id)
-    return user_id, sub_url, result
+    res = await panel_request("POST", "/users", json=payload)
+    user_obj = res.get("user") if isinstance(res, dict) and isinstance(res.get("user"), dict) else res
+    if not isinstance(user_obj, dict):
+        user_obj = {}
+
+    panel_user_id = user_obj.get("id")
+    if isinstance(panel_user_id, str) and panel_user_id.isdigit():
+        panel_user_id = int(panel_user_id)
+    elif not isinstance(panel_user_id, int):
+        panel_user_id = None
+
+    sub_url = user_obj.get("subUrl") or (res.get("subUrl") if isinstance(res, dict) else None)
+    return panel_user_id, sub_url, res if isinstance(res, dict) else {}
 
 
-async def renew_panel_user(order):
-    panel_user_id = order["target_panel_user_id"] or order["panel_user_id"]
-    if not panel_user_id:
-        raise PanelAPIError("شناسه سرویس در پنل برای تمدید مشخص نیست.")
-    payload = {
-        "planId": int(order["plan_id"]),
-        "enable": True,
-    }
-    try:
-        result = await panel_request(
-            "POST",
-            f"/users/{panel_user_id}/renew",
-            payload=payload,
-            idempotency_key=f"mahi-renew-{order['id']}",
-        )
-    except PanelAPIError:
-        result = await panel_request(
-            "PATCH",
-            f"/users/{panel_user_id}",
-            payload=payload,
-            idempotency_key=f"mahi-patch-{order['id']}",
-        )
-    sub_url = result.get("subUrl") if isinstance(result, dict) else None
-    if not sub_url:
-        sub_url = await fetch_user_sub_url(panel_user_id)
-    return panel_user_id, sub_url, result
+async def renew_panel_user(order) -> tuple[int | None, str | None, dict]:
+    target_id = order["target_panel_user_id"]
+    if not target_id:
+        raise PanelAPIError("شناسه سرویس هدف برای تمدید مشخص نیست.")
+    payload = {"planId": int(order["plan_id"])}
+    res = await panel_request("POST", f"/users/{int(target_id)}/renew", json=payload)
+    user_obj = res.get("user") if isinstance(res, dict) and isinstance(res.get("user"), dict) else res
+    if not isinstance(user_obj, dict):
+        user_obj = {}
+
+    sub_url = user_obj.get("subUrl") or (res.get("subUrl") if isinstance(res, dict) else None)
+    return int(target_id), sub_url, res if isinstance(res, dict) else {}
 
 
 # ======================== USER FLOWS ========================
@@ -456,70 +472,69 @@ async def renew_panel_user(order):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
-    context.user_data.clear()
     try:
         register_user(update.effective_user)
     except sqlite3.Error:
-        log.exception("Failed to register user")
+        log.exception("Failed to register user on /start")
 
+    context.user_data.clear()
     await update.message.reply_text(
-        "سلام 👋 به MahiCloudBot خوش آمدید.\n"
-        "برای خرید سرویس جدید از دکمه «🛒 خرید VPN» و برای مدیریت حساب از دکمه‌های منو استفاده کنید.",
+        "👋 به ربات فروش VPN خوش آمدید.\n\n"
+        "از منوی پایین می‌توانید سرویس جدید بخرید، سرویس‌های فعلی را تمدید کنید یا کیف پول خود را شارژ نمایید.",
         reply_markup=KEYBOARD,
     )
 
 
 async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    if update.message:
-        await update.message.reply_text("عملیات لغو شد.", reply_markup=KEYBOARD)
+    await update.message.reply_text("عملیات لغو شد.", reply_markup=KEYBOARD)
 
 
 async def show_plans(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
-    *,
     mode: str = "new",
     target_panel_user_id: int | None = None,
     target_name: str | None = None,
 ):
     msg = update.effective_message
-    await msg.reply_text("در حال دریافت پلن‌های فعال از پنل...")
     try:
         plans = await fetch_plans()
     except PanelAPIError as exc:
-        await msg.reply_text(f"❌ دریافت پلن‌ها ناموفق بود.\n{exc}")
+        await msg.reply_text(f"⚠️ خطا در دریافت پلن‌ها از پنل:\n{exc}", reply_markup=KEYBOARD)
         return
 
-    available = [
-        p for p in plans
-        if p.get("id") is not None and int(p["id"]) in PLAN_PRICES
-    ]
-    if not available:
+    rows = []
+    for p in plans:
+        pid = p.get("id")
+        if isinstance(pid, str) and pid.isdigit():
+            pid = int(pid)
+        if not isinstance(pid, int):
+            continue
+        if pid not in PLAN_PRICES:
+            continue
+        price = PLAN_PRICES[pid]
+        title = plan_title(p)
+        cb = (
+            f"renew_plan:{pid}:{target_panel_user_id}"
+            if mode == "renew" and target_panel_user_id
+            else f"buy:{pid}"
+        )
+        rows.append([InlineKeyboardButton(f"{title} — {price:,} تومان", callback_data=cb)])
+
+    if not rows:
         await msg.reply_text(
-            "فعلاً پلن قابل فروش تنظیم نشده است. مدیر باید PLAN_PRICES را تنظیم کند."
+            "هیچ پلن فعال یا قیمت‌گذاری‌شده‌ای یافت نشد. متغیر PLAN_PRICES را بررسی کنید.",
+            reply_markup=KEYBOARD,
         )
         return
 
-    header = "📋 لیست پلن‌های فعال:\n"
-    if mode == "renew":
-        header = f"🔄 انتخاب پلن برای تمدید سرویس ({target_name or target_panel_user_id}):\n"
-
-    lines = [header]
-    rows = []
-    for plan in available:
-        pid = int(plan["id"])
-        title = plan_title(plan)
-        desc = plan_description(plan)
-        price = PLAN_PRICES[pid]
-        lines.append(f"• {title} ({price:,} تومان)\n  {desc}")
-        cb = f"renew_plan:{pid}:{target_panel_user_id}" if mode == "renew" else f"buy:{pid}"
-        rows.append([InlineKeyboardButton(f"{title} — {price:,} تومان", callback_data=cb)])
-
-    await msg.reply_text(
-        "\n".join(lines) + "\n\nیکی از پلن‌های زیر را انتخاب کنید:",
-        reply_markup=InlineKeyboardMarkup(rows),
+    header = (
+        f"🔄 انتخاب پلن برای تمدید سرویس ({target_name or target_panel_user_id}):"
+        if mode == "renew"
+        else "🛒 پلن مورد نظر خود را انتخاب کنید:"
     )
+    await msg.reply_text(header, reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def begin_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, plan_id: int):
@@ -527,13 +542,14 @@ async def begin_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, plan_id:
         plans = await fetch_plans()
         plan = next((p for p in plans if int(p.get("id", -1)) == plan_id), None)
     except (PanelAPIError, ValueError) as exc:
-        await update.callback_query.message.reply_text(f"خطا در دریافت پلن: {exc}")
+        await update.callback_query.message.reply_text(f"خطا در دریافت اطلاعات پلن: {exc}")
         return
 
     if not plan or plan_id not in PLAN_PRICES:
         await update.callback_query.message.reply_text("این پلن در حال حاضر قابل خرید نیست.")
         return
 
+    context.user_data.clear()
     context.user_data["buy_plan"] = {
         "id": plan_id,
         "name": plan_title(plan),
@@ -541,18 +557,10 @@ async def begin_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, plan_id:
     }
     context.user_data["state"] = "waiting_username"
     await update.callback_query.message.reply_text(
-        f"پلن انتخاب‌شده: {plan_title(plan)}\n"
-        f"مشخصات: {plan_description(plan)}\n"
+        f"پلن انتخابی: {plan_title(plan)}\n"
         f"مبلغ: {PLAN_PRICES[plan_id]:,} تومان\n\n"
-        "برای ساخت سرویس، یک نام کاربری انگلیسی بفرستید "
-        "(فقط حروف، عدد، نقطه، خط تیره و زیرخط؛ ۳ تا ۳۲ کاراکتر)."
-    )
-
-
-def is_valid_username(username: str) -> bool:
-    return (
-        3 <= len(username) <= 32
-        and all(c.isascii() and (c.isalnum() or c in "._-") for c in username)
+        "لطفاً یک نام کاربری انگلیسی (۳ تا ۳۲ کاراکتر؛ حروف انگلیسی، عدد، نقطه، خط تیره و زیرخط) برای سرویس خود وارد کنید:",
+        reply_markup=KEYBOARD,
     )
 
 
@@ -568,7 +576,7 @@ async def finalize_order_payment_options(
     if balance >= amount:
         rows.append([
             InlineKeyboardButton(
-                f"💰 پرداخت از کیف پول (موجودی: {balance:,} تومان)",
+                f"💰 پرداخت از کیف پول ({balance:,} تومان)",
                 callback_data=f"pay_wallet:{order_id}",
             )
         ])
@@ -589,7 +597,7 @@ async def finalize_order_payment_options(
     wallet_line = f"موجودی کیف پول شما: {balance:,} تومان\n"
 
     await update.message.reply_text(
-        f"🧾 سفارش شماره {order_id} ثبت شد.\n\n"
+        f"✅ سفارش شماره {order_id} ثبت شد.\n\n"
         f"{title_text}"
         f"مبلغ: {amount:,} تومان\n"
         f"{wallet_line}\n"
@@ -611,7 +619,7 @@ async def process_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not plan:
         context.user_data.clear()
         await update.message.reply_text(
-            "فرایند خرید منقضی شد؛ دوباره «🛒 خرید VPN» را بزنید.",
+            "فرآیند خرید منقضی شد؛ دوباره «🛒 خرید VPN» را بزنید.",
             reply_markup=KEYBOARD,
         )
         return
@@ -628,7 +636,7 @@ async def process_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["order_id"] = order_id
     context.user_data["state"] = "waiting_receipt"
 
-        await finalize_order_payment_options(
+    await finalize_order_payment_options(
         update,
         context,
         order_id,
@@ -645,11 +653,11 @@ async def begin_renew_plan(
 ):
     try:
         plans = await fetch_plans()
-        plan = next((p for p in plans if int(p.get("id", -1)) == plan_id), None)
+                plan = next((p for p in plans if int(p.get("id", -1)) == plan_id), None)
     except (PanelAPIError, ValueError) as exc:
         await update.callback_query.message.reply_text(f"خطا در دریافت پلن: {exc}")
         return
-
+           
     if not plan or plan_id not in PLAN_PRICES:
         await update.callback_query.message.reply_text("این پلن برای تمدید در دسترس نیست.")
         return
@@ -1159,12 +1167,12 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("state", None)
         if text == BTN_CANCEL:
             await cancel_flow(update, context)
-                elif text == BTN_BUY:
+        elif text == BTN_BUY:
             await show_plans(update, context, mode="new")
         elif text == BTN_ACCOUNT:
             await my_services(update, context)
         elif text == BTN_WALLET:
-            await show_wallet(update, context)
+                        await show_wallet(update, context)
         elif text == BTN_SUPPORT:
             context.user_data["state"] = "support"
             await update.message.reply_text("پیام خود را بفرستید؛ برای خروج /cancel را ارسال کنید.")
@@ -1246,3 +1254,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
