@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import os
@@ -61,14 +62,18 @@ CARD_NUMBER = os.getenv("CARD_NUMBER", "6037-XXXX-XXXX-XXXX").strip()
 CARD_HOLDER = os.getenv("CARD_HOLDER", "نام صاحب حساب").strip()
 DB_PATH = os.getenv("DB_PATH", "bot_data.db").strip() or "bot_data.db"
 MIN_TOPUP = _parse_int_env("MIN_TOPUP", 10000, min_val=1)
+PRICE_PER_GB = _parse_int_env("PRICE_PER_GB", 15000, min_val=1)
 
 DEFAULT_PLANS = [
-    {"id": 1, "name": "پلن یک‌ماهه ۳۰ گیگ", "days": 30, "gb": 30, "price": 75000},
-    {"id": 2, "name": "پلن یک‌ماهه ۶۰ گیگ", "days": 30, "gb": 60, "price": 125000},
-    {"id": 3, "name": "پلن دوماهه ۱۰۰ گیگ", "days": 60, "gb": 100, "price": 195000},
+    {"id": 1, "name": "پلن ۳۰ گیگ (نامحدود زمانی/کاربر)", "days": 0, "gb": 30, "price": 30 * PRICE_PER_GB},
+    {"id": 2, "name": "پلن ۶۰ گیگ (نامحدود زمانی/کاربر)", "days": 0, "gb": 60, "price": 60 * PRICE_PER_GB},
+    {"id": 3, "name": "پلن ۱۰۰ گیگ (نامحدود زمانی/کاربر)", "days": 0, "gb": 100, "price": 100 * PRICE_PER_GB},
 ]
 
-_PANEL_TOKEN_CACHE: dict[str, str] = {"token": ""}
+_PANEL_SESSION: dict[str, Any] = {
+    "token": "",
+    "cookies": {},
+}
 
 
 def parse_admin_ids(raw: str) -> set[int]:
@@ -120,12 +125,28 @@ def _esc(text: Any) -> str:
     return html.escape(str(text or ""), quote=True)
 
 
+def _user_display_name(user: Any) -> str:
+    if not user:
+        return "کاربر"
+    name = (getattr(user, "full_name", None) or getattr(user, "first_name", None) or "").strip()
+    if name:
+        return name
+    uid = getattr(user, "id", None)
+    return str(uid) if uid else "کاربر"
+
+
 def _reset_user_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
-    for key in ("state", "active_order_id", "topup_amount"):
+    for key in ("state", "active_order_id", "topup_amount", "gb_digits", "gb_mode", "gb_target_uid"):
         context.user_data.pop(key, None)
 
 
-def _get_conn() -> sqlite3.Connection:
+def _format_time_limit(days: int) -> str:
+    return "زمان نامحدود" if days <= 0 else f"{days} روز"
+
+
+def _format_user_limit() -> str:
+    return "بدون محدودیت"
+    def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -307,8 +328,8 @@ def create_order(
                 user_id,
                 int(plan["id"]),
                 str(plan["name"]),
-                _to_non_neg_int(plan["days"], 30),
-                _to_non_neg_int(plan["gb"], 30),
+                _to_non_neg_int(plan["days"], 0),
+                _to_non_neg_int(plan["gb"], 1),
                 _to_non_neg_int(plan["price"], 0),
                 mode,
                 str(target_panel_uid or ""),
@@ -392,8 +413,8 @@ def complete_order(
         )
         if cur.rowcount == 0:
             return False
-        uid_val = int(order_row["user_id"])
-        if panel_uid:
+        uid_val = _to_pos_int(order_row["user_id"])
+        if uid_val and panel_uid:
             existing = conn.execute(
                 "SELECT id FROM user_services WHERE user_id = ? AND panel_uid = ? ORDER BY id DESC LIMIT 1;",
                 (uid_val, panel_uid),
@@ -518,6 +539,8 @@ def resolve_user_service_uid(user_id: int, uid_prefix: str) -> str:
         if v == clean_uid:
             return f"ref:{k}"
     key = uuid.uuid4().hex[:10]
+    while key in store:
+        key = uuid.uuid4().hex[:10]
     store[key] = clean_uid
     if len(store) > 500:
         for ok in list(store.keys())[:100]:
@@ -547,121 +570,257 @@ def _safe_json(resp: httpx.Response) -> dict[str, Any]:
         return {}
 
 
-async def _get_panel_auth_headers(force_refresh: bool = False) -> dict[str, str]:
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if PANEL_API_TOKEN:
-        headers["Authorization"] = f"Bearer {PANEL_API_TOKEN}"
-        return headers
+def _extract_token(data: dict[str, Any]) -> str:
+    candidates: list[Any] = [
+        data.get("token"),
+        data.get("access_token"),
+        data.get("jwt"),
+    ]
+    for container_key in ("data", "result", "user", "auth"):
+        sub = data.get(container_key)
+        if isinstance(sub, dict):
+            candidates.extend([sub.get("token"), sub.get("access_token"), sub.get("jwt")])
+    for c in candidates:
+        if isinstance(c, str) and c.strip():
+            return c.strip()
+    return ""
 
-    if not force_refresh and _PANEL_TOKEN_CACHE.get("token"):
-        headers["Authorization"] = f"Bearer {_PANEL_TOKEN_CACHE['token']}"
-        return headers
+
+def _build_panel_headers(token: str) -> dict[str, str]:
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["x-access-token"] = token
+    return headers
+
+
+def _merge_panel_cookies(resp: httpx.Response) -> None:
+    if resp.cookies:
+        merged = dict(_PANEL_SESSION.get("cookies") or {})
+        merged.update(dict(resp.cookies.items()))
+        _PANEL_SESSION["cookies"] = merged
+
+
+async def _refresh_panel_session(client: httpx.AsyncClient, force: bool = False) -> dict[str, str]:
+    if PANEL_API_TOKEN:
+        return _build_panel_headers(PANEL_API_TOKEN)
+
+    if force:
+        _PANEL_SESSION["token"] = ""
+
+    if not force and _PANEL_SESSION.get("token"):
+        return _build_panel_headers(str(_PANEL_SESSION["token"]))
 
     if PANEL_USERNAME and PANEL_PASSWORD:
-        login_paths = ["/api/admin/login", "/api/auth/login", "/api/login"]
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            for path in login_paths:
+        login_paths = [
+            "/api/admin/login",
+            "/api/auth/login",
+            "/api/login",
+            "/api/v1/login",
+            "/login",
+        ]
+        creds = {"username": PANEL_USERNAME, "password": PANEL_PASSWORD}
+        for path in login_paths:
+            for use_form in (False, True):
                 try:
                     resp = await client.post(
                         f"{PANEL_BASE_URL}{path}",
-                        json={"username": PANEL_USERNAME, "password": PANEL_PASSWORD},
+                        json=None if use_form else creds,
+                        data=creds if use_form else None,
+                        cookies=dict(_PANEL_SESSION.get("cookies") or {}),
                     )
+                    _merge_panel_cookies(resp)
                     if resp.status_code < 400:
                         data = _safe_json(resp)
-                        nested = data.get("data") if isinstance(data.get("data"), dict) else {}
-                        tok = data.get("token") or data.get("access_token") or nested.get("token") or ""
+                        tok = _extract_token(data)
                         if tok:
-                            _PANEL_TOKEN_CACHE["token"] = str(tok)
-                            headers["Authorization"] = f"Bearer {tok}"
-                            return headers
+                            _PANEL_SESSION["token"] = tok
+                            return _build_panel_headers(tok)
+                        if _PANEL_SESSION.get("cookies"):
+                            return _build_panel_headers("")
                 except httpx.HTTPError as exc:
-                    log.debug("Login path %s failed: %s", path, exc)
-    return headers
+                    log.debug("Login path %s (form=%s) failed: %s", path, use_form, exc)
+
+    return _build_panel_headers(str(_PANEL_SESSION.get("token") or ""))
+
+
+async def _panel_request(
+    method: str,
+    paths: list[str],
+    payload: Optional[dict[str, Any]] = None,
+    timeout: float = 20.0,
+) -> tuple[bool, int, dict[str, Any], str]:
+    if not PANEL_BASE_URL:
+        return False, 0, {}, "آدرس پنل تنظیم نشده است."
+
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        headers = await _refresh_panel_session(client, force=False)
+        last_status = 0
+        last_err = "عدم پاسخ معتبر از پنل"
+
+        for path in paths:
+            url = f"{PANEL_BASE_URL}{path}"
+            for attempt in range(2):
+                try:
+                    resp = await client.request(
+                        method=method,
+                        url=url,
+                        json=payload,
+                        headers=headers,
+                        cookies=dict(_PANEL_SESSION.get("cookies") or {}),
+                    )
+                    _merge_panel_cookies(resp)
+
+                    if resp.status_code in (401, 403) and (PANEL_USERNAME and PANEL_PASSWORD):
+                        headers = await _refresh_panel_session(client, force=True)
+                        resp = await client.request(
+                            method=method,
+                            url=url,
+                            json=payload,
+                            headers=headers,
+                            cookies=dict(_PANEL_SESSION.get("cookies") or {}),
+                        )
+                        _merge_panel_cookies(resp)
+
+                    last_status = resp.status_code
+                    data = _safe_json(resp)
+                    if resp.status_code in (200, 201):
+                        return True, resp.status_code, data, "موفق"
+                    if resp.status_code in (502, 503, 504) and attempt == 0:
+                        await asyncio.sleep(0.4)
+                        continue
+                    last_err = f"HTTP {resp.status_code} ({path}): {resp.text[:180]}"
+                    break
+                except httpx.HTTPError as exc:
+                    last_err = f"خطای شبکه ({path}): {exc}"
+                    if attempt == 0:
+                        await asyncio.sleep(0.4)
+                        continue
+                    break
+
+        return False, last_status, {}, last_err
 
 
 async def test_panel_connection() -> tuple[bool, str]:
     if not PANEL_BASE_URL:
         return False, "آدرس پنل تنظیم نشده است."
-    headers = await _get_panel_auth_headers(force_refresh=True)
-    probe_paths = ["/api/health", "/api/system/stats", "/api/users", "/api/inbounds", "/"]
-    last_err = "عدم پاسخ از سرور"
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        headers = await _refresh_panel_session(client, force=True)
+        probe_paths = ["/api/health", "/api/system/stats", "/api/users", "/api/inbounds", "/api/v1/stats", "/"]
+        last_err = "عدم پاسخ از سرور"
         for path in probe_paths:
             try:
-                resp = await client.get(f"{PANEL_BASE_URL}{path}", headers=headers)
+                resp = await client.get(
+                    f"{PANEL_BASE_URL}{path}",
+                    headers=headers,
+                    cookies=dict(_PANEL_SESSION.get("cookies") or {}),
+                )
+                _merge_panel_cookies(resp)
                 if resp.status_code < 500:
                     return True, f"اتصال به {PANEL_BASE_URL}{path} برقرار شد (کد وضعیت: {resp.status_code})."
                 last_err = f"خطای سرور {resp.status_code} در {path}"
             except httpx.HTTPError as exc:
                 last_err = str(exc)
     return False, f"خطا در ارتباط با پنل: {last_err}"
+    def _extract_service_fields(data: dict[str, Any], fallback_uid: str) -> tuple[str, str]:
+    u_obj: dict[str, Any] = data
+    for key in ("user", "data", "client", "result", "account"):
+        candidate = data.get(key)
+        if isinstance(candidate, dict):
+            u_obj = candidate
+            break
+
+    uid_raw = (
+        u_obj.get("id")
+        or u_obj.get("uuid")
+        or u_obj.get("username")
+        or u_obj.get("email")
+        or data.get("id")
+        or data.get("uuid")
+        or fallback_uid
+    )
+    link_raw: Any = (
+        u_obj.get("subscription_url")
+        or u_obj.get("sub_url")
+        or u_obj.get("subscription")
+        or u_obj.get("link")
+        or u_obj.get("vless_link")
+        or u_obj.get("config")
+        or data.get("subscription_url")
+        or data.get("sub_url")
+        or data.get("link")
+        or ""
+    )
+    if not link_raw:
+        for list_key in ("links", "configs", "subscriptions"):
+            arr = u_obj.get(list_key) or data.get(list_key)
+            if isinstance(arr, list) and arr:
+                first_item = arr[0]
+                if isinstance(first_item, str) and first_item.strip():
+                    link_raw = first_item.strip()
+                    break
+                if isinstance(first_item, dict):
+                    link_raw = (
+                        first_item.get("url")
+                        or first_item.get("link")
+                        or first_item.get("subscription_url")
+                        or ""
+                    )
+                    if link_raw:
+                        break
+
+    clean_uid = str(uid_raw if uid_raw is not None else fallback_uid).strip() or fallback_uid
+    clean_link = str(link_raw if link_raw is not None else "").strip()
+    return clean_uid, clean_link
 
 
 async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool, str, str, str]:
-    order_id = int(order["id"])
-    user_id = int(order["user_id"])
-    days = _to_non_neg_int(order["days"], 30)
-    gb = _to_non_neg_int(order["gb"], 30)
+    order_id = _to_pos_int(order.get("id")) or 0
+    user_id = _to_pos_int(order.get("user_id")) or 0
+    days = _to_non_neg_int(order.get("days"), 0)
+    gb = _to_non_neg_int(order.get("gb"), 1)
     mode = str(order.get("mode") or "new")
     target_uid = str(order.get("target_panel_uid") or "").strip()
 
-    headers = await _get_panel_auth_headers()
-    payload = {
-        "username": f"u{user_id}_o{order_id}" if mode != "renew" or not target_uid else target_uid,
+    username_val = f"u{user_id}_o{order_id}" if mode != "renew" or not target_uid else target_uid
+    payload: dict[str, Any] = {
+        "username": username_val,
         "data_limit_gb": gb,
+        "traffic_limit_gb": gb,
         "expire_days": days,
-        "note": f"tg_user:{user_id}|order:{order_id}",
+        "expiry_time": 0 if days <= 0 else days,
+        "ip_limit": 0,
+        "user_limit": 0,
+        "max_devices": 0,
+        "note": f"tg_user:{user_id}|order:{order_id}|unlimited_time_user",
     }
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        try:
-            if mode == "renew" and target_uid:
-                renew_endpoints = [
-                    f"/api/users/{target_uid}/renew",
-                    f"/api/users/{target_uid}",
-                ]
-                for ep in renew_endpoints:
-                    resp = await client.put(f"{PANEL_BASE_URL}{ep}", json=payload, headers=headers)
-                    if resp.status_code in (200, 201):
-                        data = _safe_json(resp)
-                        u_obj = data.get("user") or data.get("data") or data
-                        if not isinstance(u_obj, dict):
-                            u_obj = {}
-                        link = (
-                            u_obj.get("subscription_url")
-                            or u_obj.get("sub_url")
-                            or u_obj.get("link")
-                            or ""
-                        )
-                        return True, target_uid, str(link), "تمدید با موفقیت انجام شد"
+    if mode == "renew" and target_uid:
+        renew_endpoints = [
+            f"/api/users/{target_uid}/renew",
+            f"/api/users/{target_uid}",
+            f"/api/user/{target_uid}/renew",
+            f"/api/user/{target_uid}",
+        ]
+        ok_put, _, data_put, _ = await _panel_request("PUT", renew_endpoints, payload=payload, timeout=20.0)
+        if ok_put:
+            uid, link = _extract_service_fields(data_put, target_uid)
+            return True, uid or target_uid, link, "تمدید با موفقیت انجام شد"
 
-            create_endpoints = ["/api/users", "/api/user", "/api/create-user"]
-            last_detail = "پاسخ نامعتبر از پنل"
-            for ep in create_endpoints:
-                resp = await client.post(f"{PANEL_BASE_URL}{ep}", json=payload, headers=headers)
-                if resp.status_code in (200, 201):
-                    data = _safe_json(resp)
-                    u_obj = data.get("user") or data.get("data") or data
-                    if not isinstance(u_obj, dict):
-                        u_obj = {}
-                    uid = str(
-                        u_obj.get("id")
-                        or u_obj.get("uuid")
-                        or u_obj.get("username")
-                        or payload["username"]
-                    )
-                    link = str(
-                        u_obj.get("subscription_url")
-                        or u_obj.get("sub_url")
-                        or u_obj.get("link")
-                        or u_obj.get("vless_link")
-                        or ""
-                    )
-                    return True, uid, link, "سرویس ایجاد شد"
-                last_detail = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            return False, "", "", last_detail
-        except httpx.HTTPError as exc:
-            return False, "", "", f"خطای شبکه/API: {exc}"
+    create_endpoints = [
+        "/api/users",
+        "/api/user",
+        "/api/create-user",
+        "/api/v1/users",
+    ]
+    ok_post, _, data_post, err_detail = await _panel_request(
+        "POST", create_endpoints, payload=payload, timeout=20.0
+    )
+    if ok_post:
+        uid, link = _extract_service_fields(data_post, username_val)
+        return True, uid or username_val, link, "سرویس ایجاد شد"
+
+    return False, "", "", err_detail
 
 
 async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: int) -> tuple[bool, str]:
@@ -678,14 +837,18 @@ async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: i
     if not ok:
         return False, info
 
-    service_name = f"{order['plan_name']} ({order['gb']}GB / {order['days']}d)"
+    gb_val = _to_non_neg_int(order.get("gb"), 0)
+    days_val = _to_non_neg_int(order.get("days"), 0)
+    service_name = f"{order['plan_name']} ({gb_val}GB | {_format_time_limit(days_val)})"
     if not complete_order(order_id, link, panel_uid, service_name, mode=mode):
         return False, "ثبت نهایی سفارش در دیتابیس انجام نشد."
 
     msg_lines = [
         "✅ سرویس شما با موفقیت فعال شد.",
         f"📦 پلن: {_esc(order['plan_name'])}",
-        f"⏳ مدت: {_to_non_neg_int(order['days'], 0)} روز | 💾 حجم: {_to_non_neg_int(order['gb'], 0)} گیگابایت",
+        f"💾 حجم: {gb_val:,} گیگابایت",
+        f"🕒 زمان: {_format_time_limit(days_val)}",
+        f"👥 محدودیت کاربر: {_format_user_limit()}",
     ]
     if panel_uid:
         msg_lines.append(f"🆔 شناسه سرویس: <code>{_esc(panel_uid)}</code>")
@@ -694,23 +857,81 @@ async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: i
     else:
         msg_lines.append("ℹ️ لینک سرویس در پنل ثبت شد؛ در صورت نیاز با پشتیبانی هماهنگ کنید.")
 
-    try:
-        await context.bot.send_message(
-            chat_id=int(order["user_id"]),
-            text="\n".join(msg_lines),
-            parse_mode=ParseMode.HTML,
-        )
-    except TelegramError as exc:
-        log.warning("Failed to DM user %s for order %s: %s", order["user_id"], order_id, exc)
+    target_chat_id = _to_pos_int(order.get("user_id"))
+    if target_chat_id:
+        try:
+            await context.bot.send_message(
+                chat_id=target_chat_id,
+                text="\n".join(msg_lines),
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError as exc:
+            log.warning("Failed to DM user %s for order %s: %s", target_chat_id, order_id, exc)
 
     return True, info
-        def main_reply_keyboard() -> ReplyKeyboardMarkup:
+            def main_reply_keyboard() -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+def custom_gb_keypad() -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("1", callback_data="gb_d:1"),
+            InlineKeyboardButton("2", callback_data="gb_d:2"),
+            InlineKeyboardButton("3", callback_data="gb_d:3"),
+        ],
+        [
+            InlineKeyboardButton("4", callback_data="gb_d:4"),
+            InlineKeyboardButton("5", callback_data="gb_d:5"),
+            InlineKeyboardButton("6", callback_data="gb_d:6"),
+        ],
+        [
+            InlineKeyboardButton("7", callback_data="gb_d:7"),
+            InlineKeyboardButton("8", callback_data="gb_d:8"),
+            InlineKeyboardButton("9", callback_data="gb_d:9"),
+        ],
+        [InlineKeyboardButton("0", callback_data="gb_d:0")],
+        [
+            InlineKeyboardButton("❌ پاک", callback_data="gb_clr"),
+            InlineKeyboardButton("✅ تایید", callback_data="gb_ok"),
+        ],
+        [InlineKeyboardButton("◀️ بازگشت", callback_data="gb_back")],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "") -> str:
+    gb_num = _to_pos_int(digits)
+    if gb_num is not None:
+        gb_display = f"{gb_num:,} گیگ"
+        selected_display = f"{gb_num:,} گیگ"
+        amount = gb_num * PRICE_PER_GB
+        amount_display = f"{amount:,} تومان"
+    else:
+        gb_display = "–"
+        selected_display = "–"
+        amount_display = "0 تومان"
+
+    header_extra = ""
+    if mode == "renew" and target_uid:
+        header_extra = f"\n🔄 تمدید سرویس: <code>{_esc(target_uid)}</code>"
+
+    return (
+        "💼 <b>فاکتور خرید</b>"
+        f"{header_extra}\n\n"
+        f"• حجم: <b>{gb_display}</b>\n\n"
+        "🕒 زمان: <b>زمان نامحدود</b>\n\n"
+        "👥 محدودیت کاربر: <b>بدون محدودیت</b>\n\n"
+        f"💵 مبلغ: <b>{amount_display}</b>\n\n"
+        "↩️ حجم موردنظر خود را با دکمه‌های زیر وارد کنید.\n"
+        f"💲 هر گیگ: <b>{PRICE_PER_GB:,} تومان</b>\n"
+        f"✔️ حجم انتخاب‌شده: <b>{selected_display}</b>"
+    )
 
 
 def plans_inline_keyboard(
@@ -732,6 +953,12 @@ def plans_inline_keyboard(
         else:
             cb_data = f"buy:{pid}"
         buttons.append([InlineKeyboardButton(label, callback_data=cb_data)])
+
+    custom_cb = "gb_start:new"
+    if mode == "renew" and base_token:
+        cand = f"gb_start:rn:{base_token}"
+        custom_cb = cand if len(cand.encode("utf-8")) <= 64 else f"gb_start:rn:{_register_uid_ref(context, target_uid)}"
+    buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -773,6 +1000,26 @@ def admin_topup_keyboard(topup_id: int) -> InlineKeyboardMarkup:
     )
 
 
+async def open_custom_gb_keypad(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    mode: str = "new",
+    target_uid: str = "",
+) -> None:
+    _reset_user_flow(context)
+    context.user_data["state"] = "entering_custom_gb"
+    context.user_data["gb_digits"] = ""
+    context.user_data["gb_mode"] = mode
+    context.user_data["gb_target_uid"] = target_uid
+
+    txt = render_custom_gb_invoice("", mode=mode, target_uid=target_uid)
+    kb = custom_gb_keypad()
+    if update.callback_query and update.callback_query.message:
+        await update.callback_query.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif update.message:
+        await update.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
 async def show_plans_menu(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -781,18 +1028,10 @@ async def show_plans_menu(
     target_name: str = "",
 ) -> None:
     plans = list_active_plans()
-    if not plans:
-        txt = "در حال حاضر پلن فعالی ثبت نشده است."
-        if update.callback_query and update.callback_query.message:
-            await update.callback_query.message.reply_text(txt)
-        elif update.message:
-            await update.message.reply_text(txt)
-        return
-
     if mode == "renew" and target_uid:
-        title = f"🔄 انتخاب پلن برای تمدید سرویس ({target_name or target_uid}):"
+        title = f"🔄 انتخاب پلن یا حجم دلخواه برای تمدید ({target_name or target_uid}):"
     else:
-        title = "🛒 لطفاً پلن مورد نظر خود را انتخاب کنید:"
+        title = f"🛒 پلن آماده یا حجم دلخواه (هر گیگ {PRICE_PER_GB:,} ت — نامحدود زمانی/کاربر) را انتخاب کنید:"
 
     kb = plans_inline_keyboard(context, plans, mode=mode, target_uid=target_uid)
     if update.callback_query and update.callback_query.message:
@@ -805,7 +1044,7 @@ async def show_wallet_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     user = update.effective_user
     if not user:
         return
-    ensure_user(user.id, user.username or "", user.full_name or "")
+    ensure_user(user.id, user.username or "", _user_display_name(user))
     bal = get_wallet_balance(user.id)
     txt = (
         f"💰 موجودی فعلی کیف پول شما: <b>{bal:,} تومان</b>\n\n"
@@ -863,6 +1102,52 @@ async def show_renew_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+async def _send_order_summary(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    plan_data: dict[str, Any],
+    mode: str = "new",
+    target_uid: str = "",
+) -> None:
+    resolved_uid = resolve_user_service_uid(user_id, target_uid) if mode == "renew" else ""
+    if mode == "renew" and not resolved_uid:
+        if update.callback_query and update.callback_query.message:
+            await update.callback_query.message.reply_text("شناسه سرویس برای تمدید پیدا نشد. لطفاً دوباره تلاش کنید.")
+        elif update.message:
+            await update.message.reply_text("شناسه سرویس برای تمدید پیدا نشد. لطفاً دوباره تلاش کنید.")
+        return
+
+    order_id = create_order(user_id, plan_data, mode=mode, target_panel_uid=resolved_uid)
+    wallet_bal = get_wallet_balance(user_id)
+    amount = _to_non_neg_int(plan_data["price"], 0)
+    gb_val = _to_non_neg_int(plan_data["gb"], 0)
+    days_val = _to_non_neg_int(plan_data["days"], 0)
+    has_enough = amount > 0 and wallet_bal >= amount
+
+    _reset_user_flow(context)
+    context.user_data["state"] = "waiting_order_receipt"
+    context.user_data["active_order_id"] = order_id
+
+    txt = (
+        f"🧾 سفارش شماره <b>#{order_id}</b> ایجاد شد.\n\n"
+        f"📦 سرویس: {_esc(plan_data['name'])}\n"
+        f"💾 حجم: <b>{gb_val:,} گیگابایت</b>\n"
+        f"🕒 زمان: <b>{_format_time_limit(days_val)}</b>\n"
+        f"👥 محدودیت کاربر: <b>{_format_user_limit()}</b>\n"
+        f"💵 مبلغ قابل پرداخت: <b>{amount:,} تومان</b>\n"
+        f"💰 موجودی کیف پول شما: <b>{wallet_bal:,} تومان</b>\n\n"
+        "روش پرداخت را انتخاب کنید یا <b>عکس رسید کارت‌به‌کارت</b> را همین‌جا ارسال نمایید:\n"
+        f"💳 شماره کارت: <code>{_esc(CARD_NUMBER)}</code>\n"
+        f"👤 به نام: {_esc(CARD_HOLDER)}"
+    )
+    kb = order_payment_keyboard(order_id, has_enough)
+    if update.callback_query and update.callback_query.message:
+        await update.callback_query.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif update.message:
+        await update.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
 async def begin_buy(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -878,37 +1163,31 @@ async def begin_buy(
         if update.callback_query and update.callback_query.message:
             await update.callback_query.message.reply_text("این پلن در دسترس نیست.")
         return
+    await _send_order_summary(update, context, user.id, plan, mode=mode, target_uid=target_uid)
 
-    resolved_uid = resolve_user_service_uid(user.id, target_uid) if mode == "renew" else ""
-    if mode == "renew" and not resolved_uid:
-        if update.callback_query and update.callback_query.message:
-            await update.callback_query.message.reply_text("شناسه سرویس برای تمدید پیدا نشد. لطفاً دوباره تلاش کنید.")
+
+async def begin_custom_gb_order(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    gb_amount: int,
+    mode: str = "new",
+    target_uid: str = "",
+) -> None:
+    user = update.effective_user
+    if not user:
         return
-
-    order_id = create_order(user.id, plan, mode=mode, target_panel_uid=resolved_uid)
-    wallet_bal = get_wallet_balance(user.id)
-    amount = _to_non_neg_int(plan["price"], 0)
-    has_enough = amount > 0 and wallet_bal >= amount
-
-    _reset_user_flow(context)
-    context.user_data["state"] = "waiting_order_receipt"
-    context.user_data["active_order_id"] = order_id
-
-    txt = (
-        f"🧾 سفارش شماره <b>#{order_id}</b> ایجاد شد.\n\n"
-        f"📦 پلن: {_esc(plan['name'])}\n"
-        f"⏳ مدت: {_to_non_neg_int(plan['days'], 0)} روز | 💾 حجم: {_to_non_neg_int(plan['gb'], 0)} گیگابایت\n"
-        f"💵 مبلغ قابل پرداخت: <b>{amount:,} تومان</b>\n"
-        f"💰 موجودی کیف پول شما: <b>{wallet_bal:,} تومان</b>\n\n"
-        "روش پرداخت را انتخاب کنید یا <b>عکس رسید کارت‌به‌کارت</b> را همین‌جا ارسال نمایید:\n"
-        f"💳 شماره کارت: <code>{_esc(CARD_NUMBER)}</code>\n"
-        f"👤 به نام: {_esc(CARD_HOLDER)}"
-    )
-    kb = order_payment_keyboard(order_id, has_enough)
-    if update.callback_query and update.callback_query.message:
-        await update.callback_query.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
-    elif update.message:
-        await update.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
+    if gb_amount <= 0:
+        if update.callback_query and update.callback_query.message:
+            await update.callback_query.message.reply_text("لطفاً ابتدا حجم را با دکمه‌های عددی وارد کنید.")
+        return
+    custom_plan = {
+        "id": 0,
+        "name": f"سرویس حجمی {gb_amount:,} گیگ",
+        "days": 0,
+        "gb": gb_amount,
+        "price": gb_amount * PRICE_PER_GB,
+    }
+    await _send_order_summary(update, context, user.id, custom_plan, mode=mode, target_uid=target_uid)
 
 
 async def start_topup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int) -> None:
@@ -967,7 +1246,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user or not msg or not msg.photo:
         return
 
-    ensure_user(user.id, user.username or "", user.full_name or "")
+    disp_name = _user_display_name(user)
+    ensure_user(user.id, user.username or "", disp_name)
     file_id = msg.photo[-1].file_id
     state = context.user_data.get("state", "")
 
@@ -986,7 +1266,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         caption = (
             f"💰 درخواست شارژ جدید #{topup_id}\n"
-            f"👤 کاربر: {user.full_name} ({user.id})\n"
+            f"👤 کاربر: {disp_name} ({user.id})\n"
             f"💵 مبلغ: {amount:,} تومان"
         )
         await _notify_admins_photo(context, file_id, caption, admin_topup_keyboard(topup_id))
@@ -995,7 +1275,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     oid = _to_pos_int(context.user_data.get("active_order_id"))
     if oid is not None:
         order = get_order(oid)
-        if not order or int(order["user_id"]) != user.id:
+        if not order or _to_pos_int(order.get("user_id")) != user.id:
             _reset_user_flow(context)
             await msg.reply_text("سفارش یافت نشد. لطفاً دوباره از منوی خرید اقدام کنید.")
             return
@@ -1011,15 +1291,15 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
             caption = (
                 f"🧾 رسید سفارش جدید #{oid}\n"
-                f"👤 کاربر: {user.full_name} ({user.id})\n"
-                f"📦 پلن: {order['plan_name']}\n"
+                f"👤 کاربر: {disp_name} ({user.id})\n"
+                f"📦 سرویس: {order['plan_name']}\n"
                 f"💵 مبلغ: {_to_non_neg_int(order['amount'], 0):,} تومان"
             )
             await _notify_admins_photo(context, file_id, caption, admin_order_keyboard(oid))
             return
 
     await msg.reply_text(
-        "برای ارسال رسید، ابتدا یک پلن انتخاب کنید یا از بخش «💰 کیف پول و شارژ» مبلغ شارژ را مشخص کنید."
+        "برای ارسال رسید، ابتدا یک پلن یا حجم انتخاب کنید یا از بخش «💰 کیف پول و شارژ» مبلغ شارژ را مشخص کنید."
 )
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
@@ -1027,7 +1307,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not user or not msg or not msg.text:
         return
 
-    ensure_user(user.id, user.username or "", user.full_name or "")
+    ensure_user(user.id, user.username or "", _user_display_name(user))
     text = msg.text.strip()
     state = context.user_data.get("state", "")
 
@@ -1070,6 +1350,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await help_cmd(update, context)
         return
 
+    _reset_user_flow(context)
     await msg.reply_text("لطفاً یکی از گزینه‌های منو را انتخاب کنید.", reply_markup=main_reply_keyboard())
 
 
@@ -1078,9 +1359,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not user or not update.message:
         return
     _reset_user_flow(context)
-    ensure_user(user.id, user.username or "", user.full_name or "")
+    ensure_user(user.id, user.username or "", _user_display_name(user))
     await update.message.reply_text(
-        f"سلام {_esc(user.first_name or 'کاربر عزیز')} 👋\nبه ربات فروش و مدیریت سرویس خوش آمدید.",
+        f"سلام {_esc(_user_display_name(user))} 👋\nبه ربات فروش و مدیریت سرویس خوش آمدید.",
         reply_markup=main_reply_keyboard(),
         parse_mode=ParseMode.HTML,
     )
@@ -1091,7 +1372,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     txt = (
         "📖 <b>راهنمای استفاده از ربات:</b>\n"
-        "• از دکمه «🛒 خرید سرویس» پلن دلخواه را انتخاب کنید.\n"
+        f"• از دکمه «🛒 خرید سرویس» می‌توانید حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان نامحدود و بدون محدودیت کاربر) یا پلن آماده انتخاب کنید.\n"
         "• می‌توانید از موجودی کیف پول پرداخت کنید یا عکس رسید کارت‌به‌کارت بفرستید.\n"
         "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
         "• مدیران می‌توانند اتصال به پنل را با /panel_test بررسی کنند."
@@ -1136,6 +1417,20 @@ async def _safe_edit_caption(q, new_caption: str) -> None:
             pass
 
 
+async def _safe_edit_gb_message(q, new_text: str) -> None:
+    if not q or not q.message:
+        return
+    try:
+        await q.message.edit_text(
+            text=new_text,
+            reply_markup=custom_gb_keypad(),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError as exc:
+        if "message is not modified" not in str(exc).lower():
+            log.debug("Could not edit custom GB message: %s", exc)
+
+
 async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("Unhandled exception while processing update: %s", context.error, exc_info=context.error)
 
@@ -1151,11 +1446,75 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         pass
 
     data = q.data or ""
-    if ":" not in data:
+    if not data:
         return
 
     user_id = q.from_user.id
-    ensure_user(user_id, q.from_user.username or "", q.from_user.full_name or "")
+    ensure_user(user_id, q.from_user.username or "", _user_display_name(q.from_user))
+
+    if data.startswith("gb_start:"):
+        tail = data.split(":", 1)[1].strip()
+        if tail == "new":
+            await open_custom_gb_keypad(update, context, mode="new")
+        elif tail.startswith("rn:"):
+            uid_ref = tail[3:].strip()
+            full_uid = _lookup_uid_ref(context, user_id, uid_ref)
+            if full_uid:
+                await open_custom_gb_keypad(update, context, mode="renew", target_uid=full_uid)
+        return
+
+    if data.startswith("gb_d:"):
+        digit = data.split(":", 1)[1].strip()
+        if digit in "0123456789":
+            cur_digits = str(context.user_data.get("gb_digits") or "")
+            if cur_digits == "0":
+                cur_digits = ""
+            if len(cur_digits) < 4:
+                cur_digits += digit
+            context.user_data["state"] = "entering_custom_gb"
+            context.user_data["gb_digits"] = cur_digits
+            mode = str(context.user_data.get("gb_mode") or "new")
+            target_uid = str(context.user_data.get("gb_target_uid") or "")
+            await _safe_edit_gb_message(
+                q,
+                render_custom_gb_invoice(cur_digits, mode=mode, target_uid=target_uid),
+            )
+        return
+
+    if data == "gb_clr":
+        context.user_data["state"] = "entering_custom_gb"
+        context.user_data["gb_digits"] = ""
+        mode = str(context.user_data.get("gb_mode") or "new")
+        target_uid = str(context.user_data.get("gb_target_uid") or "")
+        await _safe_edit_gb_message(
+            q,
+            render_custom_gb_invoice("", mode=mode, target_uid=target_uid),
+        )
+        return
+
+    if data == "gb_ok":
+        cur_digits = str(context.user_data.get("gb_digits") or "")
+        gb_val = _to_pos_int(cur_digits)
+        if gb_val is None:
+            await q.message.reply_text("لطفاً ابتدا حجم موردنظر (حداقل ۱ گیگ) را وارد کنید.")
+            return
+        mode = str(context.user_data.get("gb_mode") or "new")
+        target_uid = str(context.user_data.get("gb_target_uid") or "")
+        await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid)
+        return
+
+    if data == "gb_back":
+        mode = str(context.user_data.get("gb_mode") or "new")
+        target_uid = str(context.user_data.get("gb_target_uid") or "")
+        _reset_user_flow(context)
+        if mode == "renew" and target_uid:
+            await show_plans_menu(update, context, mode="renew", target_uid=target_uid, target_name=target_uid)
+        else:
+            await show_plans_menu(update, context, mode="buy")
+        return
+
+    if ":" not in data:
+        return
 
     if data.startswith("buy:"):
         plan_id = _to_pos_int(data.split(":", 1)[1])
@@ -1198,7 +1557,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         order_id = _to_pos_int(data.split(":", 1)[1])
         if order_id is not None:
             order = get_order(order_id)
-            if order and int(order["user_id"]) == user_id:
+            if order and _to_pos_int(order.get("user_id")) == user_id:
                 if order["status"] not in ("awaiting_receipt", "pending_review"):
                     await q.message.reply_text("این سفارش قبلاً تعیین وضعیت شده است.")
                     return
@@ -1216,7 +1575,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if order_id is None:
             return
         order = get_order(order_id)
-        if not order or int(order["user_id"]) != user_id:
+        if not order or _to_pos_int(order.get("user_id")) != user_id:
             await q.message.reply_text("سفارش یافت نشد.")
             return
         if order["status"] not in ("awaiting_receipt", "pending_review"):
@@ -1266,13 +1625,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if action == "adm_ord_no":
             order = get_order(item_id)
             if order and reject_order_if_pending(item_id):
-                try:
-                    await context.bot.send_message(
-                        chat_id=int(order["user_id"]),
-                        text=f"❌ سفارش شماره {item_id} توسط ادمین رد شد.",
-                    )
-                except TelegramError:
-                    pass
+                target_uid = _to_pos_int(order.get("user_id"))
+                if target_uid:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=target_uid,
+                            text=f"❌ سفارش شماره {item_id} توسط ادمین رد شد.",
+                        )
+                    except TelegramError:
+                        pass
             await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
             return
 
@@ -1280,28 +1641,31 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             topup = get_topup(item_id)
             if topup and transition_topup_status(item_id, "approved"):
                 topup_amt = _to_non_neg_int(topup["amount"], 0)
-                if topup_amt > 0:
-                    adjust_wallet_balance(int(topup["user_id"]), topup_amt)
-                try:
-                    await context.bot.send_message(
-                        chat_id=int(topup["user_id"]),
-                        text=f"✅ شارژ کیف پول به مبلغ {topup_amt:,} تومان تایید و به حساب شما اضافه شد.",
-                    )
-                except TelegramError:
-                    pass
+                target_uid = _to_pos_int(topup.get("user_id"))
+                if target_uid and topup_amt > 0:
+                    adjust_wallet_balance(target_uid, topup_amt)
+                    try:
+                        await context.bot.send_message(
+                            chat_id=target_uid,
+                            text=f"✅ شارژ کیف پول به مبلغ {topup_amt:,} تومان تایید و به حساب شما اضافه شد.",
+                        )
+                    except TelegramError:
+                        pass
             await _safe_edit_caption(q, (q.message.caption or "") + "\n\n✅ شارژ تایید شد.")
             return
 
         if action == "adm_top_no":
             topup = get_topup(item_id)
             if topup and transition_topup_status(item_id, "rejected"):
-                try:
-                    await context.bot.send_message(
-                        chat_id=int(topup["user_id"]),
-                        text=f"❌ درخواست شارژ کیف پول شماره {item_id} رد شد.",
-                    )
-                except TelegramError:
-                    pass
+                target_uid = _to_pos_int(topup.get("user_id"))
+                if target_uid:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=target_uid,
+                            text=f"❌ درخواست شارژ کیف پول شماره {item_id} رد شد.",
+                        )
+                    except TelegramError:
+                        pass
             await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
             return
 
@@ -1330,4 +1694,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    
+                
