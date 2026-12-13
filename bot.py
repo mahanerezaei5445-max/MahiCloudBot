@@ -723,9 +723,9 @@ async def test_panel_connection() -> tuple[bool, str]:
                 last_err = str(exc)
     return False, f"خطا در ارتباط با پنل: {last_err}"
     def _extract_service_fields(data: dict[str, Any], fallback_uid: str) -> tuple[str, str]:
-    u_obj: dict[str, Any] = data
-    for key in ("user", "data", "client", "result", "account"):
-        candidate = data.get(key)
+        u_obj: dict[str, Any] = data
+        for key in ("user", "data", "client", "result", "account"):
+            candidate = data.get(key)
         if isinstance(candidate, dict):
             u_obj = candidate
             break
