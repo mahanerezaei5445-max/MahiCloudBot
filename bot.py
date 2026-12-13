@@ -653,7 +653,7 @@ async def begin_renew_plan(
 ):
     try:
         plans = await fetch_plans()
-                plan = next((p for p in plans if int(p.get("id", -1)) == plan_id), None)
+        plan = next((p for p in plans if int(p.get("id", -1)) == plan_id), None)
     except (PanelAPIError, ValueError) as exc:
         await update.callback_query.message.reply_text(f"خطا در دریافت پلن: {exc}")
         return
