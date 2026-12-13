@@ -870,10 +870,10 @@ async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: i
 
     return True, info
     def main_reply_keyboard() -> ReplyKeyboardMarkup:
-    rows = [
-        [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
-        [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
-        [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
+        rows = [
+            [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
+            [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
+            [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
