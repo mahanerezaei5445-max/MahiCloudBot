@@ -384,41 +384,94 @@ class PanelAPIError(Exception):
     pass
 
 
+CANDIDATE_BASE_URLS = [
+    PANEL_BASE_URL,
+    "https://panel.nyxcraft.ir/api/v1",
+    "https://panel.nyxcraft.ir/api",
+    "https://panel.nyxcraft.ir",
+]
+
+PLAN_PATHS = ["/plans", "/admin/plans", "/reseller/plans", "/services"]
+USERS_PATHS = ["/users", "/admin/users", "/reseller/users"]
+
+
+def _is_html_login_response(text: str) -> bool:
+    low = (text or "").lower()
+    return ("<html" in low or "<!doctype html" in low) and (
+        "sign in" in low or "login" in low or "ورود" in low
+    )
+
+
 async def panel_request(method: str, path: str, **kwargs):
     if not PANEL_API_TOKEN:
         raise PanelAPIError("توکن پنل (PANEL_API_TOKEN / NYX_API_KEY) تنظیم نشده است.")
-    headers = kwargs.pop("headers", {})
-    headers.setdefault("Authorization", f"Bearer {PANEL_API_TOKEN}")
-    headers.setdefault("Accept", "application/json")
-    url = f"{PANEL_BASE_URL}/{path.lstrip('/')}"
 
-    async with httpx.AsyncClient(timeout=25.0) as client:
-        try:
-            resp = await client.request(method, url, headers=headers, **kwargs)
-        except httpx.HTTPError as exc:
-            raise PanelAPIError(f"خطای ارتباط با پنل: {exc}") from exc
+    base_headers = kwargs.pop("headers", {})
+    base_headers.setdefault("Authorization", f"Bearer {PANEL_API_TOKEN}")
+    base_headers.setdefault("X-API-Key", PANEL_API_TOKEN)
+    base_headers.setdefault("Accept", "application/json")
+    base_headers.setdefault("X-Requested-With", "XMLHttpRequest")
 
-    if resp.status_code >= 400:
-        raise PanelAPIError(f"خطای API پنل ({resp.status_code}): {resp.text[:400]}")
+    clean_path = "/" + path.lstrip("/")
+    seen_bases: list[str] = []
+    for b in CANDIDATE_BASE_URLS:
+        nb = (b or "").rstrip("/")
+        if nb and nb not in seen_bases:
+            seen_bases.append(nb)
 
-    if not resp.content:
-        return {}
-    try:
-        return resp.json()
-    except ValueError as exc:
-        raise PanelAPIError(f"پاسخ نامعتبر (غیر JSON) از پنل دریافت شد: {resp.text[:300]}") from exc
-        
+    last_error = "پاسخی از پنل دریافت نشد."
+
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
+        for base in seen_bases:
+            url = f"{base}{clean_path}"
+            try:
+                resp = await client.request(method, url, headers=dict(base_headers), **kwargs)
+            except httpx.HTTPError as exc:
+                last_error = f"خطای ارتباط با {url}: {exc}"
+                continue
+
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location", "")
+                last_error = f"ریدایرکت ({resp.status_code}) در {url} به مقصد: {loc or 'نامشخص'}"
+                continue
+
+            if resp.status_code >= 400:
+                if _is_html_login_response(resp.text):
+                    last_error = f"صفحه ورود (Sign in) در {url} برگشت (توکن یا دسترسی API رد شد)."
+                else:
+                    last_error = f"خطای API ({resp.status_code}) در {url}: {resp.text[:250]}"
+                continue
+
+            if not resp.content:
+                return {}
+
+            try:
+                return resp.json()
+            except ValueError:
+                if _is_html_login_response(resp.text):
+                    last_error = f"پاسخ HTML صفحه ورود (Sign in) از {url} دریافت شد."
+                else:
+                    last_error = f"پاسخ غیر JSON از {url}: {resp.text[:200]}"
+                continue
+
+    raise PanelAPIError(last_error)
 
 
 async def fetch_plans() -> list[dict]:
-    data = await panel_request("GET", "/plans")
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for key in ("items", "plans", "data"):
-            if isinstance(data.get(key), list):
-                return data[key]
-    raise PanelAPIError("ساختار لیست پلن‌ها در پاسخ پنل شناسایی نشد.")
+    errors: list[str] = []
+    for p in PLAN_PATHS:
+        try:
+            data = await panel_request("GET", p)
+            if isinstance(data, list):
+                return data
+            if isinstance(data, dict):
+                for key in ("items", "plans", "data", "results"):
+                    if isinstance(data.get(key), list):
+                        return data[key]
+        except PanelAPIError as exc:
+            errors.append(str(exc))
+
+    raise PanelAPIError("هیچ‌یک از مسیرهای پلن پاسخ JSON ندادند:\n" + "\n".join(errors[-3:]))
 
 
 def plan_title(plan: dict) -> str:
@@ -439,7 +492,17 @@ async def create_panel_user(order) -> tuple[int | None, str | None, dict]:
         "planId": int(order["plan_id"]),
         "contactTelegramId": str(order["user_id"]),
     }
-    res = await panel_request("POST", "/users", json=payload)
+    last_exc: Exception | None = None
+    res = None
+    for u_path in USERS_PATHS:
+        try:
+            res = await panel_request("POST", u_path, json=payload)
+            break
+        except PanelAPIError as exc:
+            last_exc = exc
+    if res is None:
+        raise PanelAPIError(str(last_exc) if last_exc else "خطا در ساخت کاربر در پنل.")
+
     user_obj = res.get("user") if isinstance(res, dict) and isinstance(res.get("user"), dict) else res
     if not isinstance(user_obj, dict):
         user_obj = {}
@@ -459,16 +522,185 @@ async def renew_panel_user(order) -> tuple[int | None, str | None, dict]:
     if not target_id:
         raise PanelAPIError("شناسه سرویس هدف برای تمدید مشخص نیست.")
     payload = {"planId": int(order["plan_id"])}
-    res = await panel_request("POST", f"/users/{int(target_id)}/renew", json=payload)
+    last_exc: Exception | None = None
+    res = None
+    for base_u in USERS_PATHS:
+        try:
+            res = await panel_request("POST", f"{base_u}/{int(target_id)}/renew", json=payload)
+            break
+        except PanelAPIError as exc:
+            last_exc = exc
+    if res is None:
+        raise PanelAPIError(str(last_exc) if last_exc else "خطا در تمدید سرویس در پنل.")
+
     user_obj = res.get("user") if isinstance(res, dict) and isinstance(res.get("user"), dict) else res
     if not isinstance(user_obj, dict):
         user_obj = {}
 
     sub_url = user_obj.get("subUrl") or (res.get("subUrl") if isinstance(res, dict) else None)
     return int(target_id), sub_url, res if isinstance(res, dict) else {}
+    # ======================== PANEL API ========================
+
+class PanelAPIError(Exception):
+    pass
 
 
-# ======================== USER FLOWS ========================
+CANDIDATE_BASE_URLS = [
+    PANEL_BASE_URL,
+    "https://panel.nyxcraft.ir/api/v1",
+    "https://panel.nyxcraft.ir/api",
+    "https://panel.nyxcraft.ir",
+]
+
+PLAN_PATHS = ["/plans", "/admin/plans", "/reseller/plans", "/services"]
+USERS_PATHS = ["/users", "/admin/users", "/reseller/users"]
+
+
+def _is_html_login_response(text: str) -> bool:
+    low = (text or "").lower()
+    return ("<html" in low or "<!doctype html" in low) and (
+        "sign in" in low or "login" in low or "ورود" in low
+    )
+
+
+async def panel_request(method: str, path: str, **kwargs):
+    if not PANEL_API_TOKEN:
+        raise PanelAPIError("توکن پنل (PANEL_API_TOKEN / NYX_API_KEY) تنظیم نشده است.")
+
+    base_headers = kwargs.pop("headers", {})
+    base_headers.setdefault("Authorization", f"Bearer {PANEL_API_TOKEN}")
+    base_headers.setdefault("X-API-Key", PANEL_API_TOKEN)
+    base_headers.setdefault("Accept", "application/json")
+    base_headers.setdefault("X-Requested-With", "XMLHttpRequest")
+
+    clean_path = "/" + path.lstrip("/")
+    seen_bases: list[str] = []
+    for b in CANDIDATE_BASE_URLS:
+        nb = (b or "").rstrip("/")
+        if nb and nb not in seen_bases:
+            seen_bases.append(nb)
+
+    last_error = "پاسخی از پنل دریافت نشد."
+
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=False) as client:
+        for base in seen_bases:
+            url = f"{base}{clean_path}"
+            try:
+                resp = await client.request(method, url, headers=dict(base_headers), **kwargs)
+            except httpx.HTTPError as exc:
+                last_error = f"خطای ارتباط با {url}: {exc}"
+                continue
+
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location", "")
+                last_error = f"ریدایرکت ({resp.status_code}) در {url} به مقصد: {loc or 'نامشخص'}"
+                continue
+
+            if resp.status_code >= 400:
+                if _is_html_login_response(resp.text):
+                    last_error = f"صفحه ورود (Sign in) در {url} برگشت (توکن یا دسترسی API رد شد)."
+                else:
+                    last_error = f"خطای API ({resp.status_code}) در {url}: {resp.text[:250]}"
+                continue
+
+            if not resp.content:
+                return {}
+
+            try:
+                return resp.json()
+            except ValueError:
+                if _is_html_login_response(resp.text):
+                    last_error = f"پاسخ HTML صفحه ورود (Sign in) از {url} دریافت شد."
+                else:
+                    last_error = f"پاسخ غیر JSON از {url}: {resp.text[:200]}"
+                continue
+
+    raise PanelAPIError(last_error)
+
+
+async def fetch_plans() -> list[dict]:
+    errors: list[str] = []
+    for p in PLAN_PATHS:
+        try:
+            data = await panel_request("GET", p)
+            if isinstance(data, list):
+                return data
+            if isinstance(data, dict):
+                for key in ("items", "plans", "data", "results"):
+                    if isinstance(data.get(key), list):
+                        return data[key]
+        except PanelAPIError as exc:
+            errors.append(str(exc))
+
+    raise PanelAPIError("هیچ‌یک از مسیرهای پلن پاسخ JSON ندادند:\n" + "\n".join(errors[-3:]))
+
+
+def plan_title(plan: dict) -> str:
+    name = plan.get("name") or f"پلن {plan.get('id', '')}"
+    days = plan.get("durationDays") or plan.get("days")
+    vol = plan.get("dataLimit") or plan.get("volume")
+    parts = [str(name)]
+    if isinstance(vol, (int, float)) and vol > 0:
+        parts.append(f"{vol / (1024**3):.0f}GB")
+    if isinstance(days, (int, float)) and days > 0:
+        parts.append(f"{int(days)} روز")
+    return " | ".join(parts)
+
+
+async def create_panel_user(order) -> tuple[int | None, str | None, dict]:
+    payload = {
+        "name": order["username"],
+        "planId": int(order["plan_id"]),
+        "contactTelegramId": str(order["user_id"]),
+    }
+    last_exc: Exception | None = None
+    res = None
+    for u_path in USERS_PATHS:
+        try:
+            res = await panel_request("POST", u_path, json=payload)
+            break
+        except PanelAPIError as exc:
+            last_exc = exc
+    if res is None:
+        raise PanelAPIError(str(last_exc) if last_exc else "خطا در ساخت کاربر در پنل.")
+
+    user_obj = res.get("user") if isinstance(res, dict) and isinstance(res.get("user"), dict) else res
+    if not isinstance(user_obj, dict):
+        user_obj = {}
+
+    panel_user_id = user_obj.get("id")
+    if isinstance(panel_user_id, str) and panel_user_id.isdigit():
+        panel_user_id = int(panel_user_id)
+    elif not isinstance(panel_user_id, int):
+        panel_user_id = None
+
+    sub_url = user_obj.get("subUrl") or (res.get("subUrl") if isinstance(res, dict) else None)
+    return panel_user_id, sub_url, res if isinstance(res, dict) else {}
+
+
+async def renew_panel_user(order) -> tuple[int | None, str | None, dict]:
+    target_id = order["target_panel_user_id"]
+    if not target_id:
+        raise PanelAPIError("شناسه سرویس هدف برای تمدید مشخص نیست.")
+    payload = {"planId": int(order["plan_id"])}
+    last_exc: Exception | None = None
+    res = None
+    for base_u in USERS_PATHS:
+        try:
+            res = await panel_request("POST", f"{base_u}/{int(target_id)}/renew", json=payload)
+            break
+        except PanelAPIError as exc:
+            last_exc = exc
+    if res is None:
+        raise PanelAPIError(str(last_exc) if last_exc else "خطا در تمدید سرویس در پنل.")
+
+    user_obj = res.get("user") if isinstance(res, dict) and isinstance(res.get("user"), dict) else res
+    if not isinstance(user_obj, dict):
+        user_obj = {}
+
+    sub_url = user_obj.get("subUrl") or (res.get("subUrl") if isinstance(res, dict) else None)
+    return int(target_id), sub_url, res if isinstance(res, dict) else {}
+    
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
