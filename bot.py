@@ -22,10 +22,12 @@ from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -67,6 +69,28 @@ CARD_NUMBER = os.getenv("CARD_NUMBER", "0000-0000-0000-0000")
 CARD_HOLDER = os.getenv("CARD_HOLDER", "نام صاحب کارت")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@support")
 DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+# ------------------------------------------------------------------
+# قفل عضویت در کانال
+# REQUIRED_CHANNEL: @username کانال یا آی‌دی عددی (-100...). خالی = قفل خاموش
+# REQUIRED_CHANNEL_LINK: لینک عضویت (برای کانال خصوصی یا آی‌دی عددی لازم است)
+# ربات باید در کانال ادمین باشد تا بتواند عضویت را بررسی کند.
+# ------------------------------------------------------------------
+def _normalize_channel(raw: str) -> str:
+    raw = raw.strip()
+    if not raw:
+        return ""
+    m = re.search(r"t\.me/([A-Za-z0-9_]+)", raw)
+    if m:
+        return "@" + m.group(1)
+    if raw.lstrip("-").isdigit():
+        return raw
+    return raw if raw.startswith("@") else "@" + raw
+
+
+REQUIRED_CHANNEL = _normalize_channel(os.getenv("REQUIRED_CHANNEL", "@mahicloud"))
+REQUIRED_CHANNEL_LINK = os.getenv("REQUIRED_CHANNEL_LINK", "https://t.me/mahicloud").strip()
+CHECK_JOIN_CALLBACK = "chk_join"
 
 PANEL_BASE_URL = re.sub(r"/api(/v1)?/?$", "", os.getenv("PANEL_BASE_URL", "").strip().rstrip("/"))
 PANEL_USERNAME = os.getenv("PANEL_USERNAME", "").strip()
@@ -914,6 +938,81 @@ async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: 
     return True, info
 
 
+# ------------------------------------------------------------------
+# قفل عضویت در کانال
+# ------------------------------------------------------------------
+_MEMBER_STATUSES = {"creator", "administrator", "member"}
+JOIN_PROMPT_TEXT = (
+    "🔒 برای استفاده از ربات ابتدا باید در کانال ما عضو شوید.\n"
+    "بعد از عضویت، دکمه «✅ عضو شدم» را بزنید."
+)
+NOT_YET_MEMBER_TEXT = (
+    "هنوز عضو کانال نشده‌اید. ابتدا عضو شوید و سپس دوباره دکمه «✅ عضو شدم» را بزنید."
+)
+
+
+def _channel_join_url() -> str:
+    if REQUIRED_CHANNEL_LINK:
+        return REQUIRED_CHANNEL_LINK
+    if REQUIRED_CHANNEL.startswith("@"):
+        return f"https://t.me/{REQUIRED_CHANNEL[1:]}"
+    return ""
+
+
+def _join_prompt_markup() -> InlineKeyboardMarkup:
+    rows = []
+    url = _channel_join_url()
+    if url:
+        rows.append([InlineKeyboardButton("📢 عضویت در کانال", url=url)])
+    rows.append([InlineKeyboardButton("✅ عضو شدم", callback_data=CHECK_JOIN_CALLBACK)])
+    return InlineKeyboardMarkup(rows)
+
+
+async def is_channel_member(bot: Any, user_id: int) -> bool:
+    if not REQUIRED_CHANNEL or is_admin(user_id):
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=user_id)
+    except TelegramError as exc:
+        # اگر ربات ادمین کانال نباشد یا کانال اشتباه باشد، کاربران قفل می‌مانند و خطا در لاگ ثبت می‌شود
+        log.error("Channel membership check failed (channel=%s, user=%s): %s", REQUIRED_CHANNEL, user_id, exc)
+        return False
+    if member.status == "restricted":
+        return bool(getattr(member, "is_member", False))
+    return member.status in _MEMBER_STATUSES
+
+
+async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """اولین هندلر (گروه -1): کاربرانی که عضو کانال نیستند را متوقف می‌کند."""
+    if not REQUIRED_CHANNEL:
+        return
+    if update.callback_query and update.callback_query.data == CHECK_JOIN_CALLBACK:
+        return  # دکمه «عضو شدم» خودش بررسی می‌کند
+    user = update.effective_user
+    if not user:
+        return
+    if await is_channel_member(context.bot, user.id):
+        return
+
+    _reset_user_flow(context)
+    if update.callback_query:
+        try:
+            await update.callback_query.answer("ابتدا در کانال عضو شوید.", show_alert=True)
+        except TelegramError:
+            pass
+    chat = update.effective_chat
+    if chat:
+        try:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=JOIN_PROMPT_TEXT,
+                reply_markup=_join_prompt_markup(),
+            )
+        except TelegramError as exc:
+            log.warning("Could not send join prompt to %s: %s", user.id, exc)
+    raise ApplicationHandlerStop
+
+
 def main_reply_keyboard() -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
@@ -1544,6 +1643,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     user_id = q.from_user.id
+
+    if data == CHECK_JOIN_CALLBACK:
+        if await is_channel_member(context.bot, user_id):
+            await context.bot.send_message(
+                chat_id=q.message.chat_id,
+                text="✅ عضویت شما تأیید شد. حالا می‌توانید از ربات استفاده کنید.",
+                reply_markup=main_reply_keyboard(),
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=q.message.chat_id,
+                text=NOT_YET_MEMBER_TEXT,
+                reply_markup=_join_prompt_markup(),
+            )
+        return
     ensure_user(user_id, q.from_user.username or "", _user_display_name(q.from_user))
 
     if data.startswith("gb_start:"):
@@ -1808,6 +1922,8 @@ def main() -> None:
     init_db()
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
 
+    # قفل عضویت کانال: اولین هندلر تا هیچ آپدیتی بدون بررسی به منو نرسد
+    app.add_handler(TypeHandler(Update, channel_gate), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("support", support_cmd))
@@ -1820,6 +1936,8 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(_error_handler)
 
+    if REQUIRED_CHANNEL:
+        log.info("Channel lock enabled for %s", REQUIRED_CHANNEL)
     log.info("Bot started.")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
