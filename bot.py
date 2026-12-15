@@ -696,7 +696,12 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
             log.warning("Panel create ok but empty uid/link. Raw response: %s", data_post)
             return False, "", "", f"پاسخ پنل فاقد شناسه و لینک سرویس بود: {data_post}"
         final_uid = uid or username_val
-        return True, final_uid, link, "سرویس ایجاد شد"
+        info_txt = "سرویس ایجاد شد"
+        if not link:
+            raw_dbg = str(data_post)[:350]
+            log.warning("Panel create ok but no link found. Raw response: %s", raw_dbg)
+            info_txt += f" | بدون لینک. پاسخ خام پنل: {raw_dbg}"
+        return True, final_uid, link, info_txt
 
     return False, "", "", err_detail
 
