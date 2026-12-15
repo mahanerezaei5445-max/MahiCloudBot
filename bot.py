@@ -1,3 +1,595 @@
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+import uuid as uuid_lib
+from html import escape
+from typing import Any
+
+import httpx
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+)
+from telegram.constants import ParseMode
+from telegram.error import TelegramError
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
+)
+log = logging.getLogger("shop_bot")
+
+# ------------------------------------------------------------------
+# تنظیمات (از متغیرهای محیطی خونده می‌شه)
+# ------------------------------------------------------------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+
+
+def _parse_admin_ids(raw: str) -> list[int]:
+    out: list[int] = []
+    for part in raw.replace(" ", "").split(","):
+        if part.isdigit():
+            out.append(int(part))
+    return out
+
+
+ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
+PRICE_PER_GB = int(os.getenv("PRICE_PER_GB", "1500") or 1500)
+MIN_TOPUP = int(os.getenv("MIN_TOPUP", "10000") or 10000)
+CARD_NUMBER = os.getenv("CARD_NUMBER", "0000-0000-0000-0000")
+CARD_HOLDER = os.getenv("CARD_HOLDER", "نام صاحب کارت")
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@support")
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+PANEL_BASE_URL = os.getenv("PANEL_BASE_URL", "").strip().rstrip("/")
+PANEL_USERNAME = os.getenv("PANEL_USERNAME", "").strip()
+PANEL_PASSWORD = os.getenv("PANEL_PASSWORD", "").strip()
+PANEL_API_TOKEN = os.getenv("PANEL_API_TOKEN", "").strip()
+PANEL_VERIFY_SSL = os.getenv("PANEL_VERIFY_SSL", "1").strip() not in ("0", "false", "False")
+
+# ------------------------------------------------------------------
+# توابع کمکی
+# ------------------------------------------------------------------
+_DB_LOCK = threading.RLock()
+
+
+def _esc(value: Any) -> str:
+    return escape(str(value if value is not None else ""), quote=False)
+
+
+def _to_pos_int(value: Any) -> int | None:
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        n = int(str(value).strip())
+        return n if n > 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _to_non_neg_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        n = int(float(str(value).strip()))
+        return n if n >= 0 else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _user_display_name(user: Any) -> str:
+    name = " ".join(
+        p for p in (getattr(user, "first_name", "") or "", getattr(user, "last_name", "") or "") if p
+    ).strip()
+    return name or (getattr(user, "username", "") or "") or str(getattr(user, "id", ""))
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def _format_time_limit(days: int) -> str:
+    return "نامحدود" if days <= 0 else f"{days} روز"
+
+
+def _format_user_limit() -> str:
+    return "بدون محدودیت"
+
+
+def _reset_user_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
+    for key in (
+        "state",
+        "gb_digits",
+        "gb_mode",
+        "gb_target_uid",
+        "topup_amount",
+        "active_order_id",
+    ):
+        context.user_data.pop(key, None)
+
+
+def _register_uid_ref(context: ContextTypes.DEFAULT_TYPE, uid: str) -> str:
+    refs: dict[str, str] = context.user_data.setdefault("uid_refs", {})
+    for token, value in refs.items():
+        if value == uid:
+            return token
+    token = uuid_lib.uuid4().hex[:10]
+    refs[token] = uid
+    if len(refs) > 50:
+        for old in list(refs.keys())[:-50]:
+            refs.pop(old, None)
+    return token
+
+
+def _lookup_uid_ref(context: ContextTypes.DEFAULT_TYPE, user_id: int, token: str) -> str:
+    refs: dict[str, str] = context.user_data.get("uid_refs") or {}
+    full_uid = refs.get(token, "")
+    if not full_uid:
+        return ""
+    return full_uid if resolve_user_service_uid(user_id, full_uid) else ""
+
+
+# ------------------------------------------------------------------
+# دیتابیس (SQLite)
+# ------------------------------------------------------------------
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+def init_db() -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT DEFAULT '',
+                    name TEXT DEFAULT '',
+                    balance INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    days INTEGER NOT NULL DEFAULT 0,
+                    gb INTEGER NOT NULL DEFAULT 1,
+                    price INTEGER NOT NULL DEFAULT 0,
+                    active INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE TABLE IF NOT EXISTS orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    plan_id INTEGER NOT NULL DEFAULT 0,
+                    plan_name TEXT NOT NULL DEFAULT '',
+                    gb INTEGER NOT NULL DEFAULT 0,
+                    days INTEGER NOT NULL DEFAULT 0,
+                    amount INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'awaiting_receipt',
+                    mode TEXT NOT NULL DEFAULT 'new',
+                    target_panel_uid TEXT DEFAULT '',
+                    receipt_file_id TEXT DEFAULT '',
+                    config_link TEXT DEFAULT '',
+                    panel_uid TEXT DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS topups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    amount INTEGER NOT NULL DEFAULT 0,
+                    receipt_file_id TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS services (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    panel_uid TEXT NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    config_link TEXT DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+                CREATE INDEX IF NOT EXISTS idx_services_user ON services(user_id);
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def ensure_user(user_id: int, username: str, name: str) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, username, name, balance, created_at) "
+                "VALUES (?, ?, ?, 0, ?)",
+                (user_id, username or "", name or "", int(time.time())),
+            )
+            conn.execute(
+                "UPDATE users SET username = ?, name = ? WHERE user_id = ?",
+                (username or "", name or "", user_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_wallet_balance(user_id: int) -> int:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            return int(row["balance"]) if row else 0
+        finally:
+            conn.close()
+
+
+def adjust_wallet_balance(user_id: int, delta: int) -> bool:
+    """اگه موجودی بعد از تغییر منفی بشه، هیچ تغییری اعمال نمی‌شه و False برمی‌گرده."""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "UPDATE users SET balance = balance + ? WHERE user_id = ? AND balance + ? >= 0",
+                (int(delta), user_id, int(delta)),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+
+
+# ---------------------------- پلن‌ها ----------------------------
+def list_active_plans() -> list[dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT * FROM plans WHERE active = 1 ORDER BY price ASC, id ASC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def get_plan(plan_id: int) -> dict[str, Any] | None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            return _row(conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone())
+        finally:
+            conn.close()
+
+
+# ---------------------------- سفارش‌ها ----------------------------
+def create_order(user_id: int, plan_data: dict[str, Any], mode: str = "new", target_panel_uid: str = "") -> int:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO orders (user_id, plan_id, plan_name, gb, days, amount, status, mode, "
+                "target_panel_uid, created_at) VALUES (?, ?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?, ?)",
+                (
+                    user_id,
+                    _to_non_neg_int(plan_data.get("id"), 0),
+                    str(plan_data.get("name") or "سرویس"),
+                    _to_non_neg_int(plan_data.get("gb"), 0),
+                    _to_non_neg_int(plan_data.get("days"), 0),
+                    _to_non_neg_int(plan_data.get("price"), 0),
+                    mode,
+                    target_panel_uid or "",
+                    int(time.time()),
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+
+def get_order(order_id: int) -> dict[str, Any] | None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            return _row(conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
+        finally:
+            conn.close()
+
+
+def attach_order_receipt(order_id: int, file_id: str) -> bool:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "UPDATE orders SET receipt_file_id = ?, status = 'pending_review' "
+                "WHERE id = ? AND status IN ('awaiting_receipt', 'pending_review')",
+                (file_id, order_id),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+
+
+def reject_order_if_pending(order_id: int) -> bool:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "UPDATE orders SET status = 'rejected' "
+                "WHERE id = ? AND status IN ('awaiting_receipt', 'pending_review')",
+                (order_id,),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+
+
+def complete_order(order_id: int, link: str, panel_uid: str, service_name: str, mode: str = "new") -> bool:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            order = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if not order:
+                return False
+            cur = conn.execute(
+                "UPDATE orders SET status = 'completed', config_link = ?, panel_uid = ? "
+                "WHERE id = ? AND status IN ('awaiting_receipt', 'pending_review')",
+                (link or "", panel_uid or "", order_id),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return False
+
+            user_id = int(order["user_id"])
+            target = str(order["target_panel_uid"] or "")
+            updated = 0
+            if mode == "renew" and target:
+                cur2 = conn.execute(
+                    "UPDATE services SET service_name = ?, "
+                    "config_link = CASE WHEN ? != '' THEN ? ELSE config_link END "
+                    "WHERE user_id = ? AND panel_uid = ?",
+                    (service_name, link or "", link or "", user_id, target),
+                )
+                updated = cur2.rowcount
+            if updated == 0:
+                conn.execute(
+                    "INSERT INTO services (user_id, panel_uid, service_name, config_link, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (user_id, panel_uid or target, service_name, link or "", int(time.time())),
+                )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            conn.rollback()
+            log.exception("complete_order failed for order %s", order_id)
+            return False
+        finally:
+            conn.close()
+
+
+# ---------------------------- شارژ کیف پول ----------------------------
+def create_topup(user_id: int, amount: int, file_id: str) -> int:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO topups (user_id, amount, receipt_file_id, status, created_at) "
+                "VALUES (?, ?, ?, 'pending', ?)",
+                (user_id, int(amount), file_id, int(time.time())),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+
+def get_topup(topup_id: int) -> dict[str, Any] | None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            return _row(conn.execute("SELECT * FROM topups WHERE id = ?", (topup_id,)).fetchone())
+        finally:
+            conn.close()
+
+
+def transition_topup_status(topup_id: int, new_status: str) -> bool:
+    """فقط از وضعیت pending به وضعیت جدید می‌ره؛ از تایید دوباره (و شارژ دوباره) جلوگیری می‌کنه."""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "UPDATE topups SET status = ? WHERE id = ? AND status = 'pending'",
+                (new_status, topup_id),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+
+
+# ---------------------------- سرویس‌ها ----------------------------
+def list_user_services(user_id: int) -> list[dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM services WHERE user_id = ? ORDER BY id DESC", (user_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def resolve_user_service_uid(user_id: int, panel_uid: str) -> str:
+    """اگه سرویس مال همین کاربر باشه شناسه رو برمی‌گردونه، وگرنه رشته خالی."""
+    if not panel_uid:
+        return ""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT panel_uid FROM services WHERE user_id = ? AND panel_uid = ? LIMIT 1",
+                (user_id, panel_uid),
+            ).fetchone()
+            return str(row["panel_uid"]) if row else ""
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------
+# اتصال به پنل
+# ------------------------------------------------------------------
+_PANEL_TOKEN_CACHE: dict[str, Any] = {"token": "", "ts": 0.0}
+
+
+def _parse_token(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    tok = data.get("access_token") or data.get("token")
+    if not tok and isinstance(data.get("data"), dict):
+        tok = data["data"].get("access_token") or data["data"].get("token")
+    return str(tok or "").strip()
+
+
+async def _panel_login(client: httpx.AsyncClient) -> str:
+    if PANEL_API_TOKEN:
+        return PANEL_API_TOKEN
+    if not (PANEL_USERNAME and PANEL_PASSWORD):
+        return ""
+    now = time.time()
+    if _PANEL_TOKEN_CACHE["token"] and now - float(_PANEL_TOKEN_CACHE["ts"]) < 1500:
+        return str(_PANEL_TOKEN_CACHE["token"])
+
+    attempts = (
+        ("/api/admin/token", "form"),
+        ("/api/login", "json"),
+        ("/api/auth/login", "json"),
+    )
+    for path, kind in attempts:
+        url = f"{PANEL_BASE_URL}{path}"
+        try:
+            if kind == "form":
+                resp = await client.post(url, data={"username": PANEL_USERNAME, "password": PANEL_PASSWORD})
+            else:
+                resp = await client.post(url, json={"username": PANEL_USERNAME, "password": PANEL_PASSWORD})
+        except httpx.HTTPError as exc:
+            log.warning("Panel login request failed (%s): %s", path, exc)
+            continue
+        if resp.status_code == 200:
+            try:
+                tok = _parse_token(resp.json())
+            except ValueError:
+                tok = ""
+            if tok:
+                _PANEL_TOKEN_CACHE["token"] = tok
+                _PANEL_TOKEN_CACHE["ts"] = now
+                return tok
+    return ""
+
+
+async def _panel_request(
+    method: str,
+    endpoints: list[str],
+    payload: dict[str, Any] | None = None,
+    timeout: float = 20.0,
+) -> tuple[bool, int, dict[str, Any], str]:
+    """خروجی: (موفق؟، status code، داده JSON، متن خطا)"""
+    if not PANEL_BASE_URL:
+        return False, 0, {}, "آدرس پنل (PANEL_BASE_URL) تنظیم نشده است."
+
+    last_err = "پاسخی از پنل دریافت نشد."
+    last_status = 0
+    try:
+        async with httpx.AsyncClient(timeout=timeout, verify=PANEL_VERIFY_SSL) as client:
+            token = await _panel_login(client)
+            headers = {"Accept": "application/json"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+
+            for path in endpoints:
+                url = f"{PANEL_BASE_URL}{path}"
+                try:
+                    if method.upper() == "GET":
+                        resp = await client.get(url, headers=headers)
+                    else:
+                        resp = await client.request(method.upper(), url, headers=headers, json=payload)
+                except httpx.HTTPError as exc:
+                    last_err = f"خطای اتصال به پنل: {exc}"
+                    continue
+
+                last_status = resp.status_code
+                if 200 <= resp.status_code < 300:
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        data = {}
+                    if not isinstance(data, dict):
+                        data = {"data": data}
+                    return True, resp.status_code, data, ""
+
+                if resp.status_code == 401:
+                    _PANEL_TOKEN_CACHE["token"] = ""
+                    last_err = "احراز هویت پنل ناموفق بود (نام کاربری/رمز/توکن را بررسی کنید)."
+                    break
+                if resp.status_code == 403:
+                    last_err = "دسترسی به پنل مجاز نیست (403)."
+                    break
+                if resp.status_code in (404, 405):
+                    last_err = f"آدرس {path} در پنل پیدا نشد ({resp.status_code})."
+                    continue
+
+                body = resp.text[:200].replace("\n", " ")
+                last_err = f"پنل خطا داد ({resp.status_code}): {body}"
+                if resp.status_code < 500:
+                    break
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Panel request crashed")
+        return False, last_status, {}, f"خطای غیرمنتظره در اتصال به پنل: {exc}"
+
+    return False, last_status, {}, last_err
+
+
+async def test_panel_connection() -> tuple[bool, str]:
+    if not PANEL_BASE_URL:
+        return False, "PANEL_BASE_URL تنظیم نشده است."
+    ok, status, _, err = await _panel_request(
+        "GET",
+        ["/api/system", "/api/users?limit=1", "/api/user?limit=1", "/api/v1/users?limit=1"],
+        timeout=15.0,
+    )
+    if ok:
+        return True, f"اتصال به پنل برقرار است (HTTP {status})."
+    return False, err
+
+
 def _extract_service_fields(data: dict[str, Any], fallback_uid: str) -> tuple[str, str]:
     u_obj: dict[str, Any] = data
     for key in ("user", "data", "client", "result", "account"):
@@ -78,10 +670,13 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
             f"/api/user/{target_uid}/renew",
             f"/api/user/{target_uid}",
         ]
-        ok_put, _, data_put, _ = await _panel_request("PUT", renew_endpoints, payload=payload, timeout=20.0)
+        ok_put, _, data_put, err_put = await _panel_request(
+            "PUT", renew_endpoints, payload=payload, timeout=20.0
+        )
         if ok_put:
             uid, link = _extract_service_fields(data_put, target_uid)
             return True, uid or target_uid, link, "تمدید با موفقیت انجام شد"
+        return False, "", "", f"تمدید ناموفق بود: {err_put}"
 
     create_endpoints = [
         "/api/users",
@@ -99,7 +694,21 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
     return False, "", "", err_detail
 
 
+_FULFILLING: set[int] = set()
+_WALLET_PAYING: set[int] = set()
+
+
 async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: int) -> tuple[bool, str]:
+    if order_id in _FULFILLING:
+        return False, "این سفارش در حال پردازش است؛ چند لحظه صبر کنید."
+    _FULFILLING.add(order_id)
+    try:
+        return await _fulfill_order_on_panel(context, order_id)
+    finally:
+        _FULFILLING.discard(order_id)
+
+
+async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: int) -> tuple[bool, str]:
     order = get_order(order_id)
     if not order:
         return False, "سفارش پیدا نشد."
@@ -113,15 +722,16 @@ async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: i
     if not ok:
         return False, info
 
+    plan_name = str(order.get("plan_name") or "سرویس")
     gb_val = _to_non_neg_int(order.get("gb"), 0)
     days_val = _to_non_neg_int(order.get("days"), 0)
-    service_name = f"{order['plan_name']} ({gb_val}GB | {_format_time_limit(days_val)})"
+    service_name = f"{plan_name} ({gb_val}GB | {_format_time_limit(days_val)})"
     if not complete_order(order_id, link, panel_uid, service_name, mode=mode):
         return False, "ثبت نهایی سفارش در دیتابیس انجام نشد."
 
     msg_lines = [
         "✅ سرویس شما با موفقیت فعال شد.",
-        f"📦 پلن: {_esc(order['plan_name'])}",
+        f"📦 پلن: {_esc(plan_name)}",
         f"💾 حجم: {gb_val:,} گیگابایت",
         f"🕒 زمان: {_format_time_limit(days_val)}",
         f"👥 محدودیت کاربر: {_format_user_limit()}",
@@ -145,7 +755,9 @@ async def fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: i
             log.warning("Failed to DM user %s for order %s: %s", target_chat_id, order_id, exc)
 
     return True, info
-    def main_reply_keyboard() -> ReplyKeyboardMarkup:
+
+
+def main_reply_keyboard() -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
@@ -224,16 +836,13 @@ def plans_inline_keyboard(
         label = f"{p['name']} — {price_val:,} ت"
         if mode == "renew" and base_token:
             cb_data = f"rnp:{pid}:{base_token}"
-            if len(cb_data.encode("utf-8")) > 64:
-                cb_data = f"rnp:{pid}:{_register_uid_ref(context, target_uid)}"
         else:
             cb_data = f"buy:{pid}"
         buttons.append([InlineKeyboardButton(label, callback_data=cb_data)])
 
     custom_cb = "gb_start:new"
     if mode == "renew" and base_token:
-        cand = f"gb_start:rn:{base_token}"
-        custom_cb = cand if len(cand.encode("utf-8")) <= 64 else f"gb_start:rn:{_register_uid_ref(context, target_uid)}"
+        custom_cb = f"gb_start:rn:{base_token}"
     buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
     return InlineKeyboardMarkup(buttons)
 
@@ -308,7 +917,6 @@ async def show_plans_menu(
         title = f"🔄 انتخاب پلن یا حجم دلخواه برای تمدید ({target_name or target_uid}):"
     else:
         title = f"🛒 پلن آماده یا حجم دلخواه (هر گیگ {PRICE_PER_GB:,} ت — نامحدود زمانی/کاربر) را انتخاب کنید:"
-
     kb = plans_inline_keyboard(context, plans, mode=mode, target_uid=target_uid)
     if update.callback_query and update.callback_query.message:
         await update.callback_query.message.reply_text(title, reply_markup=kb)
@@ -366,9 +974,6 @@ async def show_renew_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         raw_uid = str(s["panel_uid"])
         uid_token = _register_uid_ref(context, raw_uid)
         cb_data = f"rns:{uid_token}"
-        if len(cb_data.encode("utf-8")) > 64:
-            uid_token = _register_uid_ref(context, raw_uid)
-            cb_data = f"rns:{uid_token}"
         label = f"🔄 {str(s['service_name'])[:28]}"
         buttons.append([InlineKeyboardButton(label, callback_data=cb_data)])
 
@@ -493,7 +1098,27 @@ async def start_topup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, a
         await update.callback_query.message.reply_text(txt, parse_mode=ParseMode.HTML)
     elif update.message:
         await update.message.reply_text(txt, parse_mode=ParseMode.HTML)
-                             async def _notify_admins_photo(
+
+
+async def _safe_edit_gb_message(q, new_text: str) -> None:
+    if not q or not q.message:
+        return
+    try:
+        await q.message.edit_text(
+            text=new_text,
+            reply_markup=custom_gb_keypad(),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError as exc:
+        if "message is not modified" not in str(exc).lower():
+            log.debug("Could not edit custom GB message: %s", exc)
+
+
+async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.error("Unhandled exception while processing update: %s", context.error, exc_info=context.error)
+
+
+async def _notify_admins_photo(
     context: ContextTypes.DEFAULT_TYPE,
     file_id: str,
     caption: str,
@@ -570,7 +1195,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 f"💵 مبلغ: {_to_non_neg_int(order['amount'], 0):,} تومان"
             )
             await _notify_admins_photo(context, file_id, caption, admin_order_keyboard(oid))
-            return
+        else:
+            await msg.reply_text("⚠️ ثبت رسید انجام نشد. لطفاً دوباره عکس را بفرستید یا با پشتیبانی تماس بگیرید.")
+        return
 
     if state == "entering_custom_gb":
         await msg.reply_text("ابتدا حجم موردنظر را تایید کنید تا سفارش ایجاد شود و سپس رسید بفرستید.")
@@ -579,6 +1206,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await msg.reply_text(
         "برای ارسال رسید، ابتدا یک پلن یا حجم انتخاب کنید یا از بخش «💰 کیف پول و شارژ» مبلغ شارژ را مشخص کنید."
     )
+
+
+_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -592,7 +1222,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     state = context.user_data.get("state", "")
 
     if state == "waiting_custom_topup":
-        digits = text.replace(",", "").replace("٬", "").replace(" ", "")
+        digits = text.translate(_DIGIT_MAP).replace(",", "").replace("٬", "").replace(" ", "")
         amount = _to_pos_int(digits)
         if amount is None:
             await msg.reply_text("لطفاً مبلغ را به صورت عدد مثبت (تومان) وارد کنید یا /cancel بزنید.")
@@ -622,7 +1252,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if text == "☎️ پشتیبانی":
         _reset_user_flow(context)
-        await msg.reply_text(f"☎️ برای ارتباط با پشتیبانی پیام دهید: {_esc(SUPPORT_USERNAME)}", parse_mode=ParseMode.HTML)
+        await msg.reply_text(
+            f"☎️ برای ارتباط با پشتیبانی پیام دهید: {_esc(SUPPORT_USERNAME)}",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     if text == "📖 راهنما":
@@ -697,24 +1330,6 @@ async def _safe_edit_caption(q, new_caption: str) -> None:
             pass
 
 
-async def _safe_edit_gb_message(q, new_text: str) -> None:
-    if not q or not q.message:
-        return
-    try:
-        await q.message.edit_text(
-            text=new_text,
-            reply_markup=custom_gb_keypad(),
-            parse_mode=ParseMode.HTML,
-        )
-    except TelegramError as exc:
-        if "message is not modified" not in str(exc).lower():
-            log.debug("Could not edit custom GB message: %s", exc)
-
-
-async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.error("Unhandled exception while processing update: %s", context.error, exc_info=context.error)
-
-
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     if not q or not q.from_user or not q.message:
@@ -741,11 +1356,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             full_uid = _lookup_uid_ref(context, user_id, uid_ref)
             if full_uid:
                 await open_custom_gb_keypad(update, context, mode="renew", target_uid=full_uid)
+            else:
+                await q.message.reply_text("این دکمه منقضی شده است. لطفاً دوباره از «🔄 تمدید سرویس» اقدام کنید.")
         return
 
     if data.startswith("gb_d:"):
         digit = data.split(":", 1)[1].strip()
-        if digit in "0123456789":
+        if len(digit) == 1 and digit in "0123456789":
             cur_digits = str(context.user_data.get("gb_digits") or "")
             if cur_digits == "0":
                 cur_digits = ""
@@ -808,6 +1425,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             full_uid = _lookup_uid_ref(context, user_id, raw_token)
             if full_uid:
                 await show_plans_menu(update, context, mode="renew", target_uid=full_uid, target_name=full_uid)
+            else:
+                await q.message.reply_text("این دکمه منقضی شده است. لطفاً دوباره از «🔄 تمدید سرویس» اقدام کنید.")
         return
 
     if data.startswith("rnp:"):
@@ -817,6 +1436,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             puid = _lookup_uid_ref(context, user_id, parts[2].strip())
             if pid is not None and puid:
                 await begin_buy(update, context, pid, mode="renew", target_uid=puid)
+            else:
+                await q.message.reply_text("این دکمه منقضی شده است. لطفاً دوباره از «🔄 تمدید سرویس» اقدام کنید.")
         return
 
     if data.startswith("topup:"):
@@ -835,23 +1456,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith("send_rec:"):
         order_id = _to_pos_int(data.split(":", 1)[1])
-        if order_id is not None:
-            order = get_order(order_id)
-            if order and _to_pos_int(order.get("user_id")) == user_id:
-                if order["status"] not in ("awaiting_receipt", "pending_review"):
-                    await q.message.reply_text("این سفارش قبلاً تعیین وضعیت شده است.")
-                    return
-                _reset_user_flow(context)
-                context.user_data["state"] = "waiting_order_receipt"
-                context.user_data["active_order_id"] = order_id
-                await q.message.reply_text(
-                    f"🧾 لطفاً عکس رسید سفارش <b>#{order_id}</b> را همین‌جا ارسال کنید:",
-                    parse_mode=ParseMode.HTML,
-                )
-        return
-
-    if data.startswith("pay_wallet:"):
-        order_id = _to_pos_int(data.split(":", 1)[1])
         if order_id is None:
             return
         order = get_order(order_id)
@@ -859,24 +1463,56 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await q.message.reply_text("سفارش یافت نشد.")
             return
         if order["status"] not in ("awaiting_receipt", "pending_review"):
-            await q.message.reply_text("این سفارش قابل پرداخت از کیف پول نیست.")
+            await q.message.reply_text("این سفارش قبلاً تعیین وضعیت شده است.")
             return
+        _reset_user_flow(context)
+        context.user_data["state"] = "waiting_order_receipt"
+        context.user_data["active_order_id"] = order_id
+        await q.message.reply_text(
+            f"🧾 لطفاً عکس رسید سفارش <b>#{order_id}</b> را همین‌جا ارسال کنید:",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
-        amt = _to_non_neg_int(order["amount"], 0)
-        if amt <= 0 or not adjust_wallet_balance(user_id, -amt):
-            await q.message.reply_text("موجودی کیف پول شما کافی نیست.")
+    if data.startswith("pay_wallet:"):
+        order_id = _to_pos_int(data.split(":", 1)[1])
+        if order_id is None:
             return
+        if order_id in _WALLET_PAYING:
+            await q.message.reply_text("⏳ پرداخت این سفارش در حال انجام است.")
+            return
+        _WALLET_PAYING.add(order_id)
+        try:
+            order = get_order(order_id)
+            if not order or _to_pos_int(order.get("user_id")) != user_id:
+                await q.message.reply_text("سفارش یافت نشد.")
+                return
+            if order["status"] not in ("awaiting_receipt", "pending_review"):
+                await q.message.reply_text("این سفارش قابل پرداخت از کیف پول نیست.")
+                return
 
-        ok, msg_txt = await fulfill_order_on_panel(context, order_id)
-        if ok:
-            _reset_user_flow(context)
-            await q.message.reply_text("✅ پرداخت از کیف پول انجام شد و سرویس شما فعال گردید.")
-        else:
-            if not adjust_wallet_balance(user_id, amt):
-                log.error("CRITICAL: Failed to refund %s to user %s after panel error", amt, user_id)
-            await q.message.reply_text(
-                f"⚠️ پرداخت انجام شد اما فعال‌سازی در پنل ناموفق بود؛ مبلغ به کیف پول برگشت داده شد.\nعلت: {msg_txt}"
-            )
+            amt = _to_non_neg_int(order["amount"], 0)
+            if amt <= 0 or not adjust_wallet_balance(user_id, -amt):
+                await q.message.reply_text("موجودی کیف پول شما کافی نیست.")
+                return
+
+            try:
+                ok, msg_txt = await fulfill_order_on_panel(context, order_id)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("fulfill_order_on_panel crashed for order %s", order_id)
+                ok, msg_txt = False, str(exc)
+
+            if ok:
+                _reset_user_flow(context)
+                await q.message.reply_text("✅ پرداخت از کیف پول انجام شد و سرویس شما فعال گردید.")
+            else:
+                if not adjust_wallet_balance(user_id, amt):
+                    log.error("CRITICAL: Failed to refund %s to user %s", amt, user_id)
+                await q.message.reply_text(
+                    f"⚠️ فعال‌سازی در پنل ناموفق بود؛ مبلغ به کیف پول برگشت داده شد.\nعلت: {msg_txt}"
+                )
+        finally:
+            _WALLET_PAYING.discard(order_id)
         return
 
     if data.startswith("adm_"):
@@ -893,7 +1529,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         if action == "adm_ord_ok":
-            ok, msg_txt = await fulfill_order_on_panel(context, item_id)
+            await q.message.reply_text(f"⏳ در حال فعال‌سازی سفارش #{item_id} روی پنل...")
+            try:
+                ok, msg_txt = await fulfill_order_on_panel(context, item_id)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("fulfill_order_on_panel crashed for order %s", item_id)
+                await q.message.reply_text(f"⚠️ خطای داخلی در فعال‌سازی سفارش #{item_id}:\n{exc}")
+                return
             if ok:
                 await _safe_edit_caption(
                     q, (q.message.caption or "") + f"\n\n✅ تایید و فعال شد ({msg_txt})"
@@ -914,7 +1556,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         )
                     except TelegramError:
                         pass
-            await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
+                await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
+            else:
+                await q.message.reply_text(f"⚠️ سفارش #{item_id} قبلاً تعیین وضعیت شده یا پیدا نشد.")
             return
 
         if action == "adm_top_ok":
@@ -931,7 +1575,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         )
                     except TelegramError:
                         pass
-            await _safe_edit_caption(q, (q.message.caption or "") + "\n\n✅ شارژ تایید شد.")
+                await _safe_edit_caption(q, (q.message.caption or "") + "\n\n✅ شارژ تایید شد.")
+            else:
+                await q.message.reply_text(f"⚠️ شارژ #{item_id} قبلاً تعیین وضعیت شده یا پیدا نشد.")
             return
 
         if action == "adm_top_no":
@@ -946,7 +1592,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         )
                     except TelegramError:
                         pass
-            await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
+                await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
+            else:
+                await q.message.reply_text(f"⚠️ شارژ #{item_id} قبلاً تعیین وضعیت شده یا پیدا نشد.")
             return
 
 
@@ -954,8 +1602,12 @@ def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
 
+    # جلوگیری از چاپ توکن ربات در لاگ
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
     init_db()
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -969,9 +1621,8 @@ def main() -> None:
     app.add_error_handler(_error_handler)
 
     log.info("Bot started.")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
 if __name__ == "__main__":
     main()
-    
