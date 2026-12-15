@@ -68,6 +68,10 @@ PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
 WG_PRICE_PER_GB = _env_int("WG_PRICE_PER_GB", 0) or PRICE_PER_GB
 
 
+# فروش وایرگارد فقط وقتی فعال است که WG_ENABLED=1 باشد (بعد از خرید حجم وایرگارد در پنل)
+WG_ENABLED = (os.getenv("WG_ENABLED", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def price_per_gb(svc: str) -> int:
     return WG_PRICE_PER_GB if svc == "wg" else PRICE_PER_GB
 
@@ -1081,8 +1085,9 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
-        [KeyboardButton("🔐 خرید وایرگارد")],
     ]
+    if WG_ENABLED:
+        rows.append([KeyboardButton("🔐 خرید وایرگارد")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -1166,7 +1171,7 @@ def plans_inline_keyboard(
     if mode == "renew" and base_token:
         custom_cb = f"gb_start:rn:{base_token}"
     buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه VPN (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
-    if mode != "renew":
+    if mode != "renew" and WG_ENABLED:
         buttons.append([InlineKeyboardButton(f"🔐 حجم دلخواه وایرگارد (هر گیگ {WG_PRICE_PER_GB:,} ت)", callback_data="gb_start:wg")])
     return InlineKeyboardMarkup(buttons)
 
@@ -1567,6 +1572,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if text == "🔐 خرید وایرگارد":
+        if not WG_ENABLED:
+            await msg.reply_text("خرید وایرگارد فعلاً فعال نیست.", reply_markup=main_reply_keyboard())
+            return
         await open_custom_gb_keypad(update, context, mode="new", svc="wg")
         return
 
@@ -1749,7 +1757,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         tail = data.split(":", 1)[1].strip()
         if tail == "new":
             await open_custom_gb_keypad(update, context, mode="new")
-        elif tail == "wg":
+        elif tail == "wg" and WG_ENABLED:
             await open_custom_gb_keypad(update, context, mode="new", svc="wg")
         elif tail.startswith("rn:"):
             uid_ref = tail[3:].strip()
