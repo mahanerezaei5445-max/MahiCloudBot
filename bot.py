@@ -48,9 +48,20 @@ def _parse_admin_ids(raw: str) -> list[int]:
     return out
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(float(raw))
+    except ValueError:
+        log.warning("Invalid integer for %s=%r; using default %s", name, raw, default)
+        return default
+
+
 ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
-PRICE_PER_GB = int(os.getenv("PRICE_PER_GB", "1500") or 1500)
-MIN_TOPUP = int(os.getenv("MIN_TOPUP", "10000") or 10000)
+PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
+MIN_TOPUP = _env_int("MIN_TOPUP", 10000)
 CARD_NUMBER = os.getenv("CARD_NUMBER", "0000-0000-0000-0000")
 CARD_HOLDER = os.getenv("CARD_HOLDER", "نام صاحب کارت")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@support")
@@ -469,6 +480,39 @@ def resolve_user_service_uid(user_id: int, panel_uid: str) -> str:
 # ------------------------------------------------------------------
 _PANEL_TOKEN_CACHE: dict[str, Any] = {"token": "", "ts": 0.0}
 
+_LINK_PREFIXES = (
+    "http://",
+    "https://",
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "ssr://",
+    "tuic://",
+    "hysteria://",
+    "hysteria2://",
+    "hy2://",
+    "wireguard://",
+)
+
+_LINK_KEYS = (
+    "subscription_url",
+    "sub_url",
+    "sub_link",
+    "subscription_link",
+    "subscription",
+    "sub",
+    "link",
+    "vless_link",
+    "vmess_link",
+    "trojan_link",
+    "config_link",
+    "config_url",
+    "config",
+    "url",
+    "uri",
+)
+
 
 def _parse_token(data: Any) -> str:
     if not isinstance(data, dict):
@@ -490,8 +534,11 @@ async def _panel_login(client: httpx.AsyncClient) -> str:
 
     attempts = (
         ("/api/admin/token", "form"),
+        ("/api/v1/admin/token", "form"),
         ("/api/login", "json"),
+        ("/api/v1/login", "json"),
         ("/api/auth/login", "json"),
+        ("/api/v1/auth/login", "json"),
     )
     for path, kind in attempts:
         url = f"{PANEL_BASE_URL}{path}"
@@ -550,7 +597,8 @@ async def _panel_request(
                     try:
                         data = resp.json()
                     except ValueError:
-                        data = {}
+                        raw_txt = resp.text.strip()
+                        data = {"raw_text": raw_txt} if raw_txt else {}
                     if not isinstance(data, dict):
                         data = {"data": data}
                     return True, resp.status_code, data, ""
@@ -590,6 +638,54 @@ async def test_panel_connection() -> tuple[bool, str]:
     return False, err
 
 
+def _looks_like_link(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if any(low.startswith(p) for p in _LINK_PREFIXES):
+        return s
+    if s.startswith("/sub/") or s.startswith("/subscription/"):
+        return f"{PANEL_BASE_URL}{s}" if PANEL_BASE_URL else s
+    return ""
+
+
+def _deep_find_link(obj: Any, depth: int = 0) -> str:
+    if depth > 5 or obj is None:
+        return ""
+    direct = _looks_like_link(obj)
+    if direct:
+        return direct
+
+    if isinstance(obj, dict):
+        for k in _LINK_KEYS:
+            if k in obj:
+                found = _deep_find_link(obj.get(k), depth + 1)
+                if found:
+                    return found
+        for list_key in ("links", "configs", "subscriptions", "urls", "uris"):
+            if list_key in obj:
+                found = _deep_find_link(obj.get(list_key), depth + 1)
+                if found:
+                    return found
+        for k, v in obj.items():
+            if k in _LINK_KEYS:
+                continue
+            found = _deep_find_link(v, depth + 1)
+            if found:
+                return found
+
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _deep_find_link(item, depth + 1)
+            if found:
+                return found
+
+    return ""
+
+
 def _extract_service_fields(data: dict[str, Any], fallback_uid: str) -> tuple[str, str]:
     u_obj: dict[str, Any] = data
     for key in ("user", "data", "client", "result", "account"):
@@ -607,39 +703,25 @@ def _extract_service_fields(data: dict[str, Any], fallback_uid: str) -> tuple[st
         or data.get("uuid")
         or fallback_uid
     )
-    link_raw: Any = (
-        u_obj.get("subscription_url")
-        or u_obj.get("sub_url")
-        or u_obj.get("subscription")
-        or u_obj.get("link")
-        or u_obj.get("vless_link")
-        or u_obj.get("config")
-        or data.get("subscription_url")
-        or data.get("sub_url")
-        or data.get("link")
-        or ""
-    )
-    if not link_raw:
-        for list_key in ("links", "configs", "subscriptions"):
-            arr = u_obj.get(list_key) or data.get(list_key)
-            if isinstance(arr, list) and arr:
-                first_item = arr[0]
-                if isinstance(first_item, str) and first_item.strip():
-                    link_raw = first_item.strip()
-                    break
-                if isinstance(first_item, dict):
-                    link_raw = (
-                        first_item.get("url")
-                        or first_item.get("link")
-                        or first_item.get("subscription_url")
-                        or ""
-                    )
-                    if link_raw:
-                        break
-
+    clean_link = _deep_find_link(u_obj) or _deep_find_link(data)
     clean_uid = str(uid_raw if uid_raw is not None else fallback_uid).strip() or fallback_uid
-    clean_link = str(link_raw if link_raw is not None else "").strip()
     return clean_uid, clean_link
+
+
+async def _fetch_panel_user_link(identifier: str) -> str:
+    if not identifier:
+        return ""
+    lookup_endpoints = [
+        f"/api/users/{identifier}",
+        f"/api/user/{identifier}",
+        f"/api/v1/users/{identifier}",
+        f"/api/v1/user/{identifier}",
+    ]
+    ok, _, data, _ = await _panel_request("GET", lookup_endpoints, timeout=15.0)
+    if ok:
+        _, link = _extract_service_fields(data, identifier)
+        return link
+    return ""
 
 
 async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool, str, str, str]:
@@ -669,16 +751,21 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
             f"/api/users/{target_uid}",
             f"/api/user/{target_uid}/renew",
             f"/api/user/{target_uid}",
+            f"/api/v1/users/{target_uid}/renew",
+            f"/api/v1/users/{target_uid}",
         ]
         ok_put, _, data_put, err_put = await _panel_request(
             "PUT", renew_endpoints, payload=payload, timeout=20.0
         )
         if ok_put:
             uid, link = _extract_service_fields(data_put, "")
-            if not uid and not link:
+            final_uid = uid or target_uid
+            if not link:
+                link = await _fetch_panel_user_link(final_uid)
+            if not final_uid and not link:
                 log.warning("Panel renew ok but empty uid/link. Raw response: %s", data_put)
                 return False, "", "", f"پاسخ پنل فاقد شناسه و لینک سرویس بود: {data_put}"
-            return True, uid or target_uid, link, "تمدید با موفقیت انجام شد"
+            return True, final_uid, link, "تمدید با موفقیت انجام شد"
         return False, "", "", f"تمدید ناموفق بود: {err_put}"
 
     create_endpoints = [
@@ -692,10 +779,14 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
     )
     if ok_post:
         uid, link = _extract_service_fields(data_post, "")
-        if not uid and not link:
+        final_uid = uid or username_val
+        if not link:
+            link = await _fetch_panel_user_link(final_uid)
+        if not link and final_uid != username_val:
+            link = await _fetch_panel_user_link(username_val)
+        if not final_uid and not link:
             log.warning("Panel create ok but empty uid/link. Raw response: %s", data_post)
             return False, "", "", f"پاسخ پنل فاقد شناسه و لینک سرویس بود: {data_post}"
-        final_uid = uid or username_val
         info_txt = "سرویس ایجاد شد"
         if not link:
             raw_dbg = str(data_post)[:350]
