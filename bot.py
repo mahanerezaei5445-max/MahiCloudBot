@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
 import uuid as uuid_lib
 from html import escape
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 from telegram import (
@@ -72,6 +74,30 @@ PANEL_USERNAME = os.getenv("PANEL_USERNAME", "").strip()
 PANEL_PASSWORD = os.getenv("PANEL_PASSWORD", "").strip()
 PANEL_API_TOKEN = os.getenv("PANEL_API_TOKEN", "").strip()
 PANEL_VERIFY_SSL = os.getenv("PANEL_VERIFY_SSL", "1").strip() not in ("0", "false", "False")
+
+# مسیرهای اختیاری API پنل (بعد از دیدن مستندات با /panel_docs اینجا ست کن).
+# در مسیرهای تمدید/جستجو، {uid} با شناسه سرویس جایگزین می‌شود.
+PANEL_CREATE_PATH = os.getenv("PANEL_CREATE_PATH", "").strip()
+PANEL_CREATE_METHOD = (os.getenv("PANEL_CREATE_METHOD", "POST") or "POST").strip().upper()
+PANEL_RENEW_PATH = os.getenv("PANEL_RENEW_PATH", "").strip()
+PANEL_RENEW_METHOD = (os.getenv("PANEL_RENEW_METHOD", "PUT") or "PUT").strip().upper()
+PANEL_LOOKUP_PATH = os.getenv("PANEL_LOOKUP_PATH", "").strip()
+
+
+def _env_json_dict(name: str) -> dict[str, Any]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+    except ValueError:
+        log.warning("%s is not valid JSON; ignoring it.", name)
+        return {}
+    return val if isinstance(val, dict) else {}
+
+
+# فیلدهای اضافه که به بدنه درخواست ساخت/تمدید اضافه می‌شوند، مثل {"inbound_id": 2}
+PANEL_EXTRA_PAYLOAD: dict[str, Any] = _env_json_dict("PANEL_EXTRA_PAYLOAD")
 
 # ------------------------------------------------------------------
 # توابع کمکی
@@ -567,74 +593,102 @@ async def _panel_request(
     endpoints: list[str],
     payload: dict[str, Any] | None = None,
     timeout: float = 20.0,
+    allow_empty: bool = False,
 ) -> tuple[bool, int, dict[str, Any], str]:
-    """خروجی: (موفق؟، status code، داده JSON، متن خطا)"""
+    """خروجی: (موفق؟، status code، داده JSON، متن خطا)
+
+    جواب ۲۰۰ که HTML باشد (مثلاً صفحه وب پنل) یا خالی ({}) «موفق» حساب نمی‌شود
+    و آدرس بعدی امتحان می‌شود، مگر allow_empty=True باشد.
+    """
     if not PANEL_BASE_URL:
         return False, 0, {}, "آدرس پنل (PANEL_BASE_URL) تنظیم نشده است."
 
     last_err = "پاسخی از پنل دریافت نشد."
     last_status = 0
+    tried_urls: list[str] = []
     try:
         async with httpx.AsyncClient(timeout=timeout, verify=PANEL_VERIFY_SSL) as client:
             token = await _panel_login(client)
             headers = {"Accept": "application/json"}
             if token:
                 headers["Authorization"] = f"Bearer {token}"
+                headers["X-API-Key"] = token
+                headers["api-key"] = token
 
             for path in endpoints:
                 url = f"{PANEL_BASE_URL}{path}"
+                tried_urls.append(f"{method.upper()} {url}")
                 try:
                     if method.upper() == "GET":
                         resp = await client.get(url, headers=headers)
                     else:
                         resp = await client.request(method.upper(), url, headers=headers, json=payload)
                 except httpx.HTTPError as exc:
-                    last_err = f"خطای اتصال به پنل: {exc}"
+                    last_err = f"خطای اتصال به پنل ({url}): {exc}"
                     continue
 
                 last_status = resp.status_code
                 if 200 <= resp.status_code < 300:
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    raw_txt = resp.text.strip()
+                    head = raw_txt[:200].lower()
+                    if "text/html" in ctype or head.startswith("<!doctype") or head.startswith("<html"):
+                        last_err = f"{url} صفحه HTML برگرداند (آدرس API نیست)."
+                        continue
                     try:
                         data = resp.json()
                     except ValueError:
-                        raw_txt = resp.text.strip()
-                        data = {"raw_text": raw_txt} if raw_txt else {}
+                        data = {"raw_text": raw_txt, "text": raw_txt} if raw_txt else {}
                     if not isinstance(data, dict):
                         data = {"data": data}
+                    if not data and not allow_empty:
+                        last_err = f"{url} جواب خالی داد (HTTP {resp.status_code})."
+                        continue
+                    data["_url"] = url
+                    data["_status"] = resp.status_code
                     return True, resp.status_code, data, ""
 
                 if resp.status_code == 401:
                     _PANEL_TOKEN_CACHE["token"] = ""
-                    last_err = "احراز هویت پنل ناموفق بود (نام کاربری/رمز/توکن را بررسی کنید)."
+                    last_err = f"احراز هویت پنل ناموفق بود ({url})."
                     break
                 if resp.status_code == 403:
-                    last_err = "دسترسی به پنل مجاز نیست (403)."
+                    last_err = f"دسترسی به پنل مجاز نیست (403) در {url}."
                     break
                 if resp.status_code in (404, 405):
-                    last_err = f"آدرس {path} در پنل پیدا نشد ({resp.status_code})."
+                    last_err = f"آدرس {url} پیدا نشد ({resp.status_code})."
                     continue
 
-                body = resp.text[:200].replace("\n", " ")
-                last_err = f"پنل خطا داد ({resp.status_code}): {body}"
+                body = resp.text[:250].replace("\n", " ")
+                last_err = f"پنل خطا داد ({resp.status_code}) در {url}: {body}"
                 if resp.status_code < 500:
                     break
     except Exception as exc:  # noqa: BLE001
         log.exception("Panel request crashed")
         return False, last_status, {}, f"خطای غیرمنتظره در اتصال به پنل: {exc}"
 
+    if tried_urls and last_err == "پاسخی از پنل دریافت نشد.":
+        last_err = f"پاسخی از هیچ‌یک از آدرس‌ها دریافت نشد: {', '.join(tried_urls[-3:])}"
     return False, last_status, {}, last_err
 
 
 async def test_panel_connection() -> tuple[bool, str]:
     if not PANEL_BASE_URL:
         return False, "PANEL_BASE_URL تنظیم نشده است."
-    ok, status, _, err = await _panel_request(
+    ok, status, data, err = await _panel_request(
         "GET",
-        ["/api/system", "/api/users?limit=1", "/api/user?limit=1", "/api/v1/users?limit=1"],
+        [
+            "/api/v1/openapi.json",
+            "/openapi.json",
+            "/api/v1/users?limit=1",
+            "/api/users?limit=1",
+            "/api/system",
+        ],
         timeout=15.0,
+        allow_empty=True,
     )
     if ok:
-        return True, f"اتصال به پنل برقرار است (HTTP {status})."
+        return True, f"پنل جواب JSON داد (HTTP {status}) از {data.get('_url', '')}"
     return False, err
 
 
@@ -708,20 +762,42 @@ def _extract_service_fields(data: dict[str, Any], fallback_uid: str) -> tuple[st
     return clean_uid, clean_link
 
 
+def _lookup_endpoints(ident: str) -> list[str]:
+    if PANEL_LOOKUP_PATH:
+        return [PANEL_LOOKUP_PATH.replace("{uid}", ident)]
+    return [
+        f"/api/v1/users/{ident}",
+        f"/api/v1/user/{ident}",
+        f"/api/v1/services/{ident}",
+        f"/api/users/{ident}",
+        f"/api/user/{ident}",
+        f"/api/services/{ident}",
+    ]
+
+
 async def _fetch_panel_user_link(identifier: str) -> str:
     if not identifier:
         return ""
-    lookup_endpoints = [
-        f"/api/users/{identifier}",
-        f"/api/user/{identifier}",
-        f"/api/v1/users/{identifier}",
-        f"/api/v1/user/{identifier}",
-    ]
+    lookup_endpoints = _lookup_endpoints(identifier)
     ok, _, data, _ = await _panel_request("GET", lookup_endpoints, timeout=15.0)
     if ok:
         _, link = _extract_service_fields(data, identifier)
         return link
     return ""
+
+
+async def _lookup_created_service(identifiers: list[str]) -> tuple[str, str]:
+    for ident in identifiers:
+        if not ident:
+            continue
+        ok, _, data, _ = await _panel_request("GET", _lookup_endpoints(ident), timeout=15.0)
+        if ok:
+            clean = {k: v for k, v in data.items() if not k.startswith("_")}
+            if clean:
+                uid, link = _extract_service_fields(clean, "")
+                if uid or link:
+                    return uid or ident, link
+    return "", ""
 
 
 async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool, str, str, str]:
@@ -735,8 +811,10 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
     username_val = f"u{user_id}_o{order_id}" if mode != "renew" or not target_uid else target_uid
     payload: dict[str, Any] = {
         "username": username_val,
+        "name": username_val,
         "data_limit_gb": gb,
         "traffic_limit_gb": gb,
+        "data_limit": gb,
         "expire_days": days,
         "expiry_time": 0 if days <= 0 else days,
         "ip_limit": 0,
@@ -744,52 +822,79 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
         "max_devices": 0,
         "note": f"tg_user:{user_id}|order:{order_id}|unlimited_time_user",
     }
+    payload.update(PANEL_EXTRA_PAYLOAD)
 
     if mode == "renew" and target_uid:
-        renew_endpoints = [
-            f"/api/users/{target_uid}/renew",
-            f"/api/users/{target_uid}",
-            f"/api/user/{target_uid}/renew",
-            f"/api/user/{target_uid}",
-            f"/api/v1/users/{target_uid}/renew",
-            f"/api/v1/users/{target_uid}",
-        ]
-        ok_put, _, data_put, err_put = await _panel_request(
-            "PUT", renew_endpoints, payload=payload, timeout=20.0
+        if PANEL_RENEW_PATH:
+            renew_endpoints = [PANEL_RENEW_PATH.replace("{uid}", target_uid)]
+        else:
+            renew_endpoints = [
+                f"/api/v1/users/{target_uid}/renew",
+                f"/api/v1/users/{target_uid}",
+                f"/api/v1/services/{target_uid}/renew",
+                f"/api/users/{target_uid}/renew",
+                f"/api/users/{target_uid}",
+                f"/api/user/{target_uid}/renew",
+                f"/api/user/{target_uid}",
+            ]
+        ok_put, status_put, data_put, err_put = await _panel_request(
+            PANEL_RENEW_METHOD, renew_endpoints, payload=payload, timeout=20.0
         )
         if ok_put:
-            uid, link = _extract_service_fields(data_put, "")
+            url_used = str(data_put.get("_url") or "")
+            clean_put = {k: v for k, v in data_put.items() if not k.startswith("_")}
+            uid, link = _extract_service_fields(clean_put, "")
+            if not uid and not link:
+                uid, link = await _lookup_created_service([target_uid])
             final_uid = uid or target_uid
             if not link:
                 link = await _fetch_panel_user_link(final_uid)
             if not final_uid and not link:
-                log.warning("Panel renew ok but empty uid/link. Raw response: %s", data_put)
-                return False, "", "", f"پاسخ پنل فاقد شناسه و لینک سرویس بود: {data_put}"
+                log.warning("Panel renew ok (%s) but empty uid/link. Raw: %s", url_used, clean_put)
+                return False, "", "", f"پاسخ پنل ({url_used}, HTTP {status_put}) فاقد شناسه و لینک بود: {clean_put}"
             return True, final_uid, link, "تمدید با موفقیت انجام شد"
         return False, "", "", f"تمدید ناموفق بود: {err_put}"
 
-    create_endpoints = [
-        "/api/users",
-        "/api/user",
-        "/api/create-user",
-        "/api/v1/users",
-    ]
-    ok_post, _, data_post, err_detail = await _panel_request(
-        "POST", create_endpoints, payload=payload, timeout=20.0
+    if PANEL_CREATE_PATH:
+        create_endpoints = [PANEL_CREATE_PATH]
+    else:
+        create_endpoints = [
+            "/api/v1/users",
+            "/api/v1/services",
+            "/api/users",
+            "/api/user",
+            "/api/create-user",
+            "/api/services",
+        ]
+    ok_post, status_post, data_post, err_detail = await _panel_request(
+        PANEL_CREATE_METHOD, create_endpoints, payload=payload, timeout=20.0
     )
     if ok_post:
-        uid, link = _extract_service_fields(data_post, "")
-        final_uid = uid or username_val
-        if not link:
-            link = await _fetch_panel_user_link(final_uid)
-        if not link and final_uid != username_val:
+        url_used = str(data_post.get("_url") or "")
+        clean_post = {k: v for k, v in data_post.items() if not k.startswith("_")}
+        uid, link = _extract_service_fields(clean_post, "")
+        if not uid and not link:
+            found_uid, found_link = await _lookup_created_service([username_val, str(order_id)])
+            uid = found_uid or uid
+            link = found_link or link
+        if not link and uid:
+            link = await _fetch_panel_user_link(uid)
+        if not link and username_val:
             link = await _fetch_panel_user_link(username_val)
-        if not final_uid and not link:
-            log.warning("Panel create ok but empty uid/link. Raw response: %s", data_post)
-            return False, "", "", f"پاسخ پنل فاقد شناسه و لینک سرویس بود: {data_post}"
+
+        if not uid and not link:
+            log.warning("Panel create ok (%s, HTTP %s) but empty uid/link. Raw: %s", url_used, status_post, clean_post)
+            return (
+                False,
+                "",
+                "",
+                f"پاسخ پنل ({url_used}، HTTP {status_post}) فاقد شناسه و لینک سرویس بود: {clean_post}",
+            )
+
+        final_uid = uid or username_val
         info_txt = "سرویس ایجاد شد"
         if not link:
-            raw_dbg = str(data_post)[:350]
+            raw_dbg = str(clean_post)[:350]
             log.warning("Panel create ok but no link found. Raw response: %s", raw_dbg)
             info_txt += f" | بدون لینک. پاسخ خام پنل: {raw_dbg}"
         return True, final_uid, link, info_txt
@@ -1392,7 +1497,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• از دکمه «🛒 خرید سرویس» می‌توانید حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان نامحدود و بدون محدودیت کاربر) یا پلن آماده انتخاب کنید.\n"
         "• می‌توانید از موجودی کیف پول پرداخت کنید یا عکس رسید کارت‌به‌کارت بفرستید.\n"
         "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
-        "• مدیران می‌توانند اتصال به پنل را با /panel_test بررسی کنند."
+        "• مدیران: /panel_test (تست اتصال)، /panel_docs (مستندات API پنل)، /panel_get مسیر (خواندن یک آدرس پنل)."
     )
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML)
 
@@ -1420,6 +1525,193 @@ async def panel_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     ok, info = await test_panel_connection()
     prefix = "✅" if ok else "❌"
     await update.message.reply_text(f"{prefix} {info}")
+
+
+_OPENAPI_CANDIDATES = (
+    "/api/v1/openapi.json",
+    "/openapi.json",
+    "/api/openapi.json",
+    "/api/v1/docs/openapi.json",
+    "/docs/openapi.json",
+)
+
+
+def _panel_auth_headers() -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if PANEL_API_TOKEN:
+        headers["Authorization"] = f"Bearer {PANEL_API_TOKEN}"
+        headers["X-API-Key"] = PANEL_API_TOKEN
+        headers["api-key"] = PANEL_API_TOKEN
+    return headers
+
+
+def _redact(text: str) -> str:
+    out = text
+    for secret in (PANEL_API_TOKEN, PANEL_PASSWORD, BOT_TOKEN):
+        if secret:
+            out = out.replace(secret, "***")
+    return out
+
+
+async def _fetch_openapi() -> tuple[dict[str, Any] | None, str]:
+    if not PANEL_BASE_URL:
+        return None, "PANEL_BASE_URL تنظیم نشده است."
+    tried: list[str] = []
+    try:
+        async with httpx.AsyncClient(timeout=20.0, verify=PANEL_VERIFY_SSL, follow_redirects=True) as client:
+            headers = _panel_auth_headers()
+            urls = [f"{PANEL_BASE_URL}{p}" for p in _OPENAPI_CANDIDATES]
+            try:
+                page = await client.get(f"{PANEL_BASE_URL}/api/v1/docs", headers=headers)
+                for found in re.findall(r"[\"']([^\"']*openapi[^\"']*\.json)[\"']", page.text):
+                    urls.append(urljoin(f"{PANEL_BASE_URL}/api/v1/docs", found))
+                for found in re.findall(r"url\s*:\s*[\"']([^\"']+)[\"']", page.text):
+                    urls.append(urljoin(f"{PANEL_BASE_URL}/api/v1/docs", found))
+            except httpx.HTTPError as exc:
+                tried.append(f"docs: {exc}")
+            seen: set[str] = set()
+            for url in urls:
+                if url in seen:
+                    continue
+                seen.add(url)
+                try:
+                    resp = await client.get(url, headers=headers)
+                except httpx.HTTPError as exc:
+                    tried.append(f"{url} -> {exc}")
+                    continue
+                try:
+                    spec = resp.json()
+                except ValueError:
+                    tried.append(f"{url} -> HTTP {resp.status_code} (JSON نیست)")
+                    continue
+                if isinstance(spec, dict) and isinstance(spec.get("paths"), dict):
+                    return spec, url
+                tried.append(f"{url} -> HTTP {resp.status_code} (paths ندارد)")
+    except Exception as exc:  # noqa: BLE001
+        log.exception("openapi fetch crashed")
+        return None, f"خطا: {exc}"
+    return None, "فایل OpenAPI پیدا نشد.\n" + "\n".join(tried[-6:])
+
+
+def _resolve_ref(spec: dict[str, Any], node: Any, depth: int = 0) -> Any:
+    if depth > 6 or not isinstance(node, dict):
+        return node
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        cur: Any = spec
+        for part in ref[2:].split("/"):
+            cur = cur.get(part, {}) if isinstance(cur, dict) else {}
+        return _resolve_ref(spec, cur, depth + 1)
+    return node
+
+
+def _schema_fields(spec: dict[str, Any], schema: Any, depth: int = 0) -> list[str]:
+    schema = _resolve_ref(spec, schema)
+    if not isinstance(schema, dict) or depth > 2:
+        return []
+    for key in ("allOf", "anyOf", "oneOf"):
+        if isinstance(schema.get(key), list):
+            out: list[str] = []
+            for sub in schema[key]:
+                out.extend(_schema_fields(spec, sub, depth + 1))
+            return out
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return []
+    required = set(schema.get("required") or [])
+    fields: list[str] = []
+    for name, sub in props.items():
+        sub = _resolve_ref(spec, sub)
+        typ = sub.get("type", "") if isinstance(sub, dict) else ""
+        fields.append(f"{name}{'*' if name in required else ''}{':' + str(typ) if typ else ''}")
+    return fields
+
+
+def _summarize_openapi(spec: dict[str, Any], needle: str = "") -> list[str]:
+    lines: list[str] = []
+    needle = needle.lower().strip()
+    for path, methods in (spec.get("paths") or {}).items():
+        if not isinstance(methods, dict):
+            continue
+        for method, op in methods.items():
+            if method.lower() not in ("get", "post", "put", "patch", "delete") or not isinstance(op, dict):
+                continue
+            summary = str(op.get("summary") or op.get("operationId") or "")
+            if needle and needle not in f"{path} {summary}".lower():
+                continue
+            lines.append(f"{method.upper()} {path} - {summary}".strip(" -"))
+            body = _resolve_ref(spec, op.get("requestBody") or {})
+            content = body.get("content", {}) if isinstance(body, dict) else {}
+            for ctype in ("application/json", "application/x-www-form-urlencoded"):
+                if ctype in content:
+                    fields = _schema_fields(spec, content[ctype].get("schema"))
+                    if fields:
+                        lines.append("   body: " + ", ".join(fields))
+                    break
+    return lines
+
+
+async def _reply_chunks(msg, text: str, limit: int = 3500, max_chunks: int = 12) -> None:
+    chunks: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    for part in chunks[:max_chunks]:
+        await msg.reply_text(part)
+    if len(chunks) > max_chunks:
+        await msg.reply_text("... خروجی طولانی بود؛ برای محدود کردن بنویس: /panel_docs user")
+
+
+async def panel_docs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        await msg.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    await msg.reply_text("⏳ در حال خواندن مستندات پنل...")
+    spec, info = await _fetch_openapi()
+    if spec is None:
+        await msg.reply_text(f"❌ {_redact(info)}")
+        return
+    needle = " ".join(context.args or [])
+    lines = _summarize_openapi(spec, needle)
+    if not lines:
+        await msg.reply_text("چیزی پیدا نشد. بدون فیلتر امتحان کن: /panel_docs")
+        return
+    await msg.reply_text(f"✅ منبع: {info}\nتعداد خط: {len(lines)}")
+    await _reply_chunks(msg, _redact("\n".join(lines)))
+
+
+async def panel_get_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        await msg.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    path = (context.args[0] if context.args else "").strip()
+    if not path.startswith("/") or "://" in path or ".." in path:
+        await msg.reply_text("نمونه استفاده: /panel_get /api/v1/users")
+        return
+    if not PANEL_BASE_URL:
+        await msg.reply_text("PANEL_BASE_URL تنظیم نشده است.")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=20.0, verify=PANEL_VERIFY_SSL) as client:
+            resp = await client.get(f"{PANEL_BASE_URL}{path}", headers=_panel_auth_headers())
+    except httpx.HTTPError as exc:
+        await msg.reply_text(f"❌ خطای اتصال: {_redact(str(exc))}")
+        return
+    body = _redact(resp.text[:1500])
+    await msg.reply_text(f"HTTP {resp.status_code}\n{resp.headers.get('content-type', '')}\n\n{body}")
 
 
 async def _safe_edit_caption(q, new_caption: str) -> None:
@@ -1718,6 +2010,8 @@ def main() -> None:
     app.add_handler(CommandHandler("support", support_cmd))
     app.add_handler(CommandHandler("cancel", cancel_flow))
     app.add_handler(CommandHandler("panel_test", panel_test_cmd))
+    app.add_handler(CommandHandler("panel_docs", panel_docs_cmd))
+    app.add_handler(CommandHandler("panel_get", panel_get_cmd))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
