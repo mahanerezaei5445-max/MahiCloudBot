@@ -64,6 +64,18 @@ def _env_int(name: str, default: int) -> int:
 
 ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
+# قیمت هر گیگ وایرگارد؛ اگر تنظیم نشود همان قیمت VPN است
+WG_PRICE_PER_GB = _env_int("WG_PRICE_PER_GB", 0) or PRICE_PER_GB
+
+
+def price_per_gb(svc: str) -> int:
+    return WG_PRICE_PER_GB if svc == "wg" else PRICE_PER_GB
+
+
+def _gb_price_label() -> str:
+    if WG_PRICE_PER_GB == PRICE_PER_GB:
+        return f"{PRICE_PER_GB:,} ت"
+    return f"VPN {PRICE_PER_GB:,} ت / وایرگارد {WG_PRICE_PER_GB:,} ت"
 MIN_TOPUP = _env_int("MIN_TOPUP", 10000)
 CARD_NUMBER = os.getenv("CARD_NUMBER", "0000-0000-0000-0000")
 CARD_HOLDER = os.getenv("CARD_HOLDER", "نام صاحب کارت")
@@ -184,6 +196,7 @@ def _reset_user_flow(context: ContextTypes.DEFAULT_TYPE) -> None:
         "gb_target_uid",
         "topup_amount",
         "active_order_id",
+        "gb_svc",
     ):
         context.user_data.pop(key, None)
 
@@ -366,13 +379,19 @@ def get_plan(plan_id: int) -> dict[str, Any] | None:
 
 
 # ---------------------------- سفارش‌ها ----------------------------
-def create_order(user_id: int, plan_data: dict[str, Any], mode: str = "new", target_panel_uid: str = "") -> int:
+def create_order(
+    user_id: int,
+    plan_data: dict[str, Any],
+    mode: str = "new",
+    target_panel_uid: str = "",
+    svc: str = "vpn",
+) -> int:
     with _DB_LOCK:
         conn = _connect()
         try:
             cur = conn.execute(
                 "INSERT INTO orders (user_id, plan_id, plan_name, gb, days, amount, status, mode, "
-                "target_panel_uid, created_at) VALUES (?, ?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?, ?)",
+                "target_panel_uid, created_at, svc) VALUES (?, ?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?, ?, ?)",
                 (
                     user_id,
                     _to_non_neg_int(plan_data.get("id"), 0),
@@ -383,6 +402,7 @@ def create_order(user_id: int, plan_data: dict[str, Any], mode: str = "new", tar
                     mode,
                     target_panel_uid or "",
                     int(time.time()),
+                    svc if svc in SERVICE_LABELS else "vpn",
                 ),
             )
             conn.commit()
@@ -396,20 +416,6 @@ def get_order(order_id: int) -> dict[str, Any] | None:
         conn = _connect()
         try:
             return _row(conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
-        finally:
-            conn.close()
-
-
-def set_order_svc(order_id: int, svc: str) -> bool:
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            cur = conn.execute(
-                "UPDATE orders SET svc = ? WHERE id = ? AND status = 'awaiting_receipt' AND mode = 'new'",
-                (svc, order_id),
-            )
-            conn.commit()
-            return cur.rowcount == 1
         finally:
             conn.close()
 
@@ -1075,6 +1081,7 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
+        [KeyboardButton("🔐 خرید وایرگارد")],
     ]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -1106,12 +1113,12 @@ def custom_gb_keypad() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "") -> str:
+def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "", svc: str = "vpn") -> str:
     gb_num = _to_pos_int(digits)
     if gb_num is not None:
         gb_display = f"{gb_num:,} گیگ"
         selected_display = f"{gb_num:,} گیگ"
-        amount = gb_num * PRICE_PER_GB
+        amount = gb_num * price_per_gb(svc)
         amount_display = f"{amount:,} تومان"
     else:
         gb_display = "–"
@@ -1122,15 +1129,17 @@ def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "
     if mode == "renew" and target_uid:
         header_extra = f"\n🔄 تمدید سرویس: <code>{_esc(target_uid)}</code>"
 
+    svc_label = "🔐 وایرگارد" if svc == "wg" else "🛡 VPN"
     return (
         "💼 <b>فاکتور خرید</b>"
         f"{header_extra}\n\n"
+        f"🔌 نوع سرویس: <b>{svc_label}</b>\n\n"
         f"• حجم: <b>{gb_display}</b>\n\n"
         "🕒 زمان: <b>زمان نامحدود</b>\n\n"
         "👥 محدودیت کاربر: <b>بدون محدودیت</b>\n\n"
         f"💵 مبلغ: <b>{amount_display}</b>\n\n"
         "↩️ حجم موردنظر خود را با دکمه‌های زیر وارد کنید.\n"
-        f"💲 هر گیگ: <b>{PRICE_PER_GB:,} تومان</b>\n"
+        f"💲 هر گیگ: <b>{price_per_gb(svc):,} تومان</b>\n"
         f"✔️ حجم انتخاب‌شده: <b>{selected_display}</b>"
     )
 
@@ -1156,7 +1165,7 @@ def plans_inline_keyboard(
     custom_cb = "gb_start:new"
     if mode == "renew" and base_token:
         custom_cb = f"gb_start:rn:{base_token}"
-    buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
+    buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه (هر گیگ {_gb_price_label()})", callback_data=custom_cb)])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -1203,14 +1212,16 @@ async def open_custom_gb_keypad(
     context: ContextTypes.DEFAULT_TYPE,
     mode: str = "new",
     target_uid: str = "",
+    svc: str = "vpn",
 ) -> None:
     _reset_user_flow(context)
     context.user_data["state"] = "entering_custom_gb"
+    context.user_data["gb_svc"] = svc if svc in SERVICE_LABELS else "vpn"
     context.user_data["gb_digits"] = ""
     context.user_data["gb_mode"] = mode
     context.user_data["gb_target_uid"] = target_uid
 
-    txt = render_custom_gb_invoice("", mode=mode, target_uid=target_uid)
+    txt = render_custom_gb_invoice("", mode=mode, target_uid=target_uid, svc=svc)
     kb = custom_gb_keypad()
     if update.callback_query and update.callback_query.message:
         await update.callback_query.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -1229,7 +1240,7 @@ async def show_plans_menu(
     if mode == "renew" and target_uid:
         title = f"🔄 انتخاب پلن یا حجم دلخواه برای تمدید ({target_name or target_uid}):"
     else:
-        title = f"🛒 پلن آماده یا حجم دلخواه (هر گیگ {PRICE_PER_GB:,} ت — نامحدود زمانی/کاربر) را انتخاب کنید:"
+        title = f"🛒 پلن آماده یا حجم دلخواه (هر گیگ {_gb_price_label()} — نامحدود زمانی/کاربر) را انتخاب کنید:"
     kb = plans_inline_keyboard(context, plans, mode=mode, target_uid=target_uid)
     if update.callback_query and update.callback_query.message:
         await update.callback_query.message.reply_text(title, reply_markup=kb)
@@ -1300,15 +1311,7 @@ def _order_summary_markup(order: dict[str, Any], wallet_bal: int) -> InlineKeybo
     order_id = int(order["id"])
     amount = _to_non_neg_int(order.get("amount"), 0)
     has_enough = amount > 0 and wallet_bal >= amount
-    rows = list(order_payment_keyboard(order_id, has_enough).inline_keyboard)
-    if str(order.get("mode") or "new") == "new":
-        cur = _order_svc(order)
-        svc_row = [
-            InlineKeyboardButton(("✅ " if cur == key else "") + label, callback_data=f"svc:{order_id}:{key}")
-            for key, label in SERVICE_LABELS.items()
-        ]
-        rows = [svc_row] + rows
-    return InlineKeyboardMarkup(rows)
+    return order_payment_keyboard(order_id, has_enough)
 
 
 async def _send_order_summary(
@@ -1318,6 +1321,7 @@ async def _send_order_summary(
     plan_data: dict[str, Any],
     mode: str = "new",
     target_uid: str = "",
+    svc: str = "vpn",
 ) -> None:
     resolved_uid = resolve_user_service_uid(user_id, target_uid) if mode == "renew" else ""
     if mode == "renew" and not resolved_uid:
@@ -1327,7 +1331,7 @@ async def _send_order_summary(
             await update.message.reply_text("شناسه سرویس برای تمدید پیدا نشد. لطفاً دوباره تلاش کنید.")
         return
 
-    order_id = create_order(user_id, plan_data, mode=mode, target_panel_uid=resolved_uid)
+    order_id = create_order(user_id, plan_data, mode=mode, target_panel_uid=resolved_uid, svc=svc)
     wallet_bal = get_wallet_balance(user_id)
     amount = _to_non_neg_int(plan_data["price"], 0)
     gb_val = _to_non_neg_int(plan_data["gb"], 0)
@@ -1382,6 +1386,7 @@ async def begin_custom_gb_order(
     gb_amount: int,
     mode: str = "new",
     target_uid: str = "",
+    svc: str = "vpn",
 ) -> None:
     user = update.effective_user
     if not user:
@@ -1395,9 +1400,9 @@ async def begin_custom_gb_order(
         "name": f"سرویس حجمی {gb_amount:,} گیگ",
         "days": 0,
         "gb": gb_amount,
-        "price": gb_amount * PRICE_PER_GB,
+        "price": gb_amount * price_per_gb(svc),
     }
-    await _send_order_summary(update, context, user.id, custom_plan, mode=mode, target_uid=target_uid)
+    await _send_order_summary(update, context, user.id, custom_plan, mode=mode, target_uid=target_uid, svc=svc)
 
 
 async def start_topup_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int) -> None:
@@ -1559,6 +1564,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await start_topup_flow(update, context, amount)
         return
 
+    if text == "🔐 خرید وایرگارد":
+        await open_custom_gb_keypad(update, context, mode="new", svc="wg")
+        return
+
     if text == "🛒 خرید سرویس":
         _reset_user_flow(context)
         await show_plans_menu(update, context, mode="buy")
@@ -1616,7 +1625,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📖 <b>راهنمای استفاده از ربات:</b>\n"
         f"• از دکمه «🛒 خرید سرویس» می‌توانید حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان نامحدود و بدون محدودیت کاربر) یا پلن آماده انتخاب کنید.\n"
         "• می‌توانید از موجودی کیف پول پرداخت کنید یا عکس رسید کارت‌به‌کارت بفرستید.\n"
-        "• در صفحه‌ی سفارش می‌توانید نوع سرویس (VPN یا وایرگارد) را انتخاب کنید.\n"
+        "• برای خرید وایرگارد از دکمه «🔐 خرید وایرگارد» استفاده کنید.\n"
         "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
         "• مدیران: /panel_test (تست اتصال و موجودی پنل)، /panel_get مسیر (خواندن یک آدرس پنل)."
     )
@@ -1761,7 +1770,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             target_uid = str(context.user_data.get("gb_target_uid") or "")
             await _safe_edit_gb_message(
                 q,
-                render_custom_gb_invoice(cur_digits, mode=mode, target_uid=target_uid),
+                render_custom_gb_invoice(cur_digits, mode=mode, target_uid=target_uid, svc=str(context.user_data.get("gb_svc") or "vpn")),
             )
         return
 
@@ -1772,7 +1781,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         target_uid = str(context.user_data.get("gb_target_uid") or "")
         await _safe_edit_gb_message(
             q,
-            render_custom_gb_invoice("", mode=mode, target_uid=target_uid),
+            render_custom_gb_invoice("", mode=mode, target_uid=target_uid, svc=str(context.user_data.get("gb_svc") or "vpn")),
         )
         return
 
@@ -1784,7 +1793,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         mode = str(context.user_data.get("gb_mode") or "new")
         target_uid = str(context.user_data.get("gb_target_uid") or "")
-        await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid)
+        svc = str(context.user_data.get("gb_svc") or "vpn")
+        await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid, svc=svc)
         return
 
     if data == "gb_back":
@@ -1798,27 +1808,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if ":" not in data:
-        return
-
-    if data.startswith("svc:"):
-        parts = data.split(":")
-        oid = _to_pos_int(parts[1]) if len(parts) == 3 else None
-        svc_new = parts[2] if len(parts) == 3 else ""
-        order = get_order(oid) if oid else None
-        if not order or int(order["user_id"]) != user_id or svc_new not in SERVICE_LABELS:
-            await q.message.reply_text("این سفارش پیدا نشد.")
-            return
-        if order["status"] != "awaiting_receipt" or str(order.get("mode") or "new") != "new":
-            await q.message.reply_text("نوع سرویس این سفارش دیگر قابل تغییر نیست.")
-            return
-        if set_order_svc(oid, svc_new):
-            order = get_order(oid) or order
-            try:
-                await q.edit_message_reply_markup(
-                    reply_markup=_order_summary_markup(order, get_wallet_balance(user_id))
-                )
-            except TelegramError:
-                pass
         return
 
     if data.startswith("buy:"):
