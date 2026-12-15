@@ -101,6 +101,13 @@ PANEL_VERIFY_SSL = os.getenv("PANEL_VERIFY_SSL", "1").strip() not in ("0", "fals
 # تنظیمات پنل نمایندگی nyxcraft (API v1)
 # نوع سرویس: vpn (لینک اشتراک)، proxy (پروکسی تلگرام) یا wg (وایرگارد)
 PANEL_SVC = (os.getenv("PANEL_SVC", "vpn") or "vpn").strip().lower()
+# انواع سرویسی که مشتری می‌تواند انتخاب کند
+SERVICE_LABELS: dict[str, str] = {"vpn": "🛡 VPN", "wg": "🔐 وایرگارد"}
+
+
+def _order_svc(order: dict[str, Any]) -> str:
+    s = str(order.get("svc") or "").strip().lower()
+    return s if s in SERVICE_LABELS else PANEL_SVC
 # تعداد دستگاه همزمان برای هر کاربر (پنل حداکثر 10 قبول می‌کند؛ پیش‌فرض خود پنل 1 است)
 PANEL_DEVICES = max(1, min(10, int(float(os.getenv("PANEL_DEVICES", "1") or 1))))
 
@@ -282,6 +289,19 @@ def init_db() -> None:
             conn.close()
 
 
+def _migrate_db() -> None:
+    """افزودن ستون‌های جدید به دیتابیس‌های قدیمی"""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+            if "svc" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN svc TEXT NOT NULL DEFAULT 'vpn'")
+                conn.commit()
+        finally:
+            conn.close()
+
+
 def ensure_user(user_id: int, username: str, name: str) -> None:
     with _DB_LOCK:
         conn = _connect()
@@ -376,6 +396,20 @@ def get_order(order_id: int) -> dict[str, Any] | None:
         conn = _connect()
         try:
             return _row(conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
+        finally:
+            conn.close()
+
+
+def set_order_svc(order_id: int, svc: str) -> bool:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "UPDATE orders SET svc = ? WHERE id = ? AND status = 'awaiting_receipt' AND mode = 'new'",
+                (svc, order_id),
+            )
+            conn.commit()
+            return cur.rowcount == 1
         finally:
             conn.close()
 
@@ -761,6 +795,25 @@ def _deep_find_link(obj: Any, depth: int = 0) -> str:
     return ""
 
 
+def _deep_find_wg_config(obj: Any, depth: int = 0) -> str:
+    """کانفیگ متنی وایرگارد (شامل [Interface]) را داخل پاسخ پنل پیدا می‌کند"""
+    if depth > 5 or obj is None:
+        return ""
+    if isinstance(obj, str):
+        return obj.strip() if "[Interface]" in obj else ""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            found = _deep_find_wg_config(v, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _deep_find_wg_config(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
 def _extract_service_fields(data: dict[str, Any], fallback_uid: str) -> tuple[str, str]:
     u_obj: dict[str, Any] = data
     for key in ("user", "data", "client", "result", "account"):
@@ -837,9 +890,10 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
         return True, target_uid, link, "تمدید با موفقیت انجام شد"
 
     # ---------------- ساخت کاربر جدید ----------------
+    svc_type = _order_svc(order)
     payload: dict[str, Any] = {
         "kind": "vol",
-        "svc": PANEL_SVC,
+        "svc": svc_type,
         "name": _panel_client_name(user_id, order_id),
         "volume_gb": gb,
         "days": days,
@@ -864,8 +918,11 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
         return False, "", "", f"پاسخ پنل شناسه کاربر نداشت: {str(data_post)[:300]}"
     uid = str(panel_id)
     link = str(data_post.get("link") or "").strip() or _deep_find_link(data_post)
+    if not link and svc_type == "wg":
+        link = _deep_find_wg_config(data_post)
     if not link:
-        link = _deep_find_link(await _fetch_panel_client(uid))
+        client_data = await _fetch_panel_client(uid)
+        link = _deep_find_link(client_data) or (_deep_find_wg_config(client_data) if svc_type == "wg" else "")
     info = "سرویس ایجاد شد"
     if data_post.get("replayed"):
         info += " (درخواست تکراری بود؛ همان سرویس قبلی برگردانده شد)"
@@ -1239,6 +1296,21 @@ async def show_renew_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+def _order_summary_markup(order: dict[str, Any], wallet_bal: int) -> InlineKeyboardMarkup:
+    order_id = int(order["id"])
+    amount = _to_non_neg_int(order.get("amount"), 0)
+    has_enough = amount > 0 and wallet_bal >= amount
+    rows = list(order_payment_keyboard(order_id, has_enough).inline_keyboard)
+    if str(order.get("mode") or "new") == "new":
+        cur = _order_svc(order)
+        svc_row = [
+            InlineKeyboardButton(("✅ " if cur == key else "") + label, callback_data=f"svc:{order_id}:{key}")
+            for key, label in SERVICE_LABELS.items()
+        ]
+        rows = [svc_row] + rows
+    return InlineKeyboardMarkup(rows)
+
+
 async def _send_order_summary(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1278,7 +1350,8 @@ async def _send_order_summary(
         f"💳 شماره کارت: <code>{_esc(CARD_NUMBER)}</code>\n"
         f"👤 به نام: {_esc(CARD_HOLDER)}"
     )
-    kb = order_payment_keyboard(order_id, has_enough)
+    order_row = get_order(order_id) or {"id": order_id, "amount": amount, "mode": mode}
+    kb = _order_summary_markup(order_row, wallet_bal)
     if update.callback_query and update.callback_query.message:
         await update.callback_query.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML)
     elif update.message:
@@ -1543,6 +1616,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📖 <b>راهنمای استفاده از ربات:</b>\n"
         f"• از دکمه «🛒 خرید سرویس» می‌توانید حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان نامحدود و بدون محدودیت کاربر) یا پلن آماده انتخاب کنید.\n"
         "• می‌توانید از موجودی کیف پول پرداخت کنید یا عکس رسید کارت‌به‌کارت بفرستید.\n"
+        "• در صفحه‌ی سفارش می‌توانید نوع سرویس (VPN یا وایرگارد) را انتخاب کنید.\n"
         "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
         "• مدیران: /panel_test (تست اتصال و موجودی پنل)، /panel_get مسیر (خواندن یک آدرس پنل)."
     )
@@ -1724,6 +1798,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if ":" not in data:
+        return
+
+    if data.startswith("svc:"):
+        parts = data.split(":")
+        oid = _to_pos_int(parts[1]) if len(parts) == 3 else None
+        svc_new = parts[2] if len(parts) == 3 else ""
+        order = get_order(oid) if oid else None
+        if not order or int(order["user_id"]) != user_id or svc_new not in SERVICE_LABELS:
+            await q.message.reply_text("این سفارش پیدا نشد.")
+            return
+        if order["status"] != "awaiting_receipt" or str(order.get("mode") or "new") != "new":
+            await q.message.reply_text("نوع سرویس این سفارش دیگر قابل تغییر نیست.")
+            return
+        if set_order_svc(oid, svc_new):
+            order = get_order(oid) or order
+            try:
+                await q.edit_message_reply_markup(
+                    reply_markup=_order_summary_markup(order, get_wallet_balance(user_id))
+                )
+            except TelegramError:
+                pass
         return
 
     if data.startswith("buy:"):
@@ -1920,6 +2015,7 @@ def main() -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     init_db()
+    _migrate_db()
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
 
     # قفل عضویت کانال: اولین هندلر تا هیچ آپدیتی بدون بررسی به منو نرسد
