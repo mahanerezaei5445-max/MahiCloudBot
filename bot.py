@@ -674,7 +674,10 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
             "PUT", renew_endpoints, payload=payload, timeout=20.0
         )
         if ok_put:
-            uid, link = _extract_service_fields(data_put, target_uid)
+            uid, link = _extract_service_fields(data_put, "")
+            if not uid and not link:
+                log.warning("Panel renew ok but empty uid/link. Raw response: %s", data_put)
+                return False, "", "", f"پاسخ پنل فاقد شناسه و لینک سرویس بود: {data_put}"
             return True, uid or target_uid, link, "تمدید با موفقیت انجام شد"
         return False, "", "", f"تمدید ناموفق بود: {err_put}"
 
@@ -688,8 +691,12 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
         "POST", create_endpoints, payload=payload, timeout=20.0
     )
     if ok_post:
-        uid, link = _extract_service_fields(data_post, username_val)
-        return True, uid or username_val, link, "سرویس ایجاد شد"
+        uid, link = _extract_service_fields(data_post, "")
+        if not uid and not link:
+            log.warning("Panel create ok but empty uid/link. Raw response: %s", data_post)
+            return False, "", "", f"پاسخ پنل فاقد شناسه و لینک سرویس بود: {data_post}"
+        final_uid = uid or username_val
+        return True, final_uid, link, "سرویس ایجاد شد"
 
     return False, "", "", err_detail
 
@@ -720,6 +727,7 @@ async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: 
     mode = str(order.get("mode") or "new")
     ok, panel_uid, link, info = await provision_or_renew_panel_service(order)
     if not ok:
+        log.error("Provision failed for order=%s mode=%s: %s", order_id, mode, info)
         return False, info
 
     plan_name = str(order.get("plan_name") or "سرویس")
