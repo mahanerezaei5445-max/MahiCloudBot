@@ -1165,7 +1165,9 @@ def plans_inline_keyboard(
     custom_cb = "gb_start:new"
     if mode == "renew" and base_token:
         custom_cb = f"gb_start:rn:{base_token}"
-    buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه (هر گیگ {_gb_price_label()})", callback_data=custom_cb)])
+    buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه VPN (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
+    if mode != "renew":
+        buttons.append([InlineKeyboardButton(f"🔐 حجم دلخواه وایرگارد (هر گیگ {WG_PRICE_PER_GB:,} ت)", callback_data="gb_start:wg")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -1240,7 +1242,7 @@ async def show_plans_menu(
     if mode == "renew" and target_uid:
         title = f"🔄 انتخاب پلن یا حجم دلخواه برای تمدید ({target_name or target_uid}):"
     else:
-        title = f"🛒 پلن آماده یا حجم دلخواه (هر گیگ {_gb_price_label()} — نامحدود زمانی/کاربر) را انتخاب کنید:"
+        title = f"🛒 پلن آماده یا حجم دلخواه (نامحدود زمانی/کاربر) را انتخاب کنید:"
     kb = plans_inline_keyboard(context, plans, mode=mode, target_uid=target_uid)
     if update.callback_query and update.callback_query.message:
         await update.callback_query.message.reply_text(title, reply_markup=kb)
@@ -1747,6 +1749,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         tail = data.split(":", 1)[1].strip()
         if tail == "new":
             await open_custom_gb_keypad(update, context, mode="new")
+        elif tail == "wg":
+            await open_custom_gb_keypad(update, context, mode="new", svc="wg")
         elif tail.startswith("rn:"):
             uid_ref = tail[3:].strip()
             full_uid = _lookup_uid_ref(context, user_id, uid_ref)
