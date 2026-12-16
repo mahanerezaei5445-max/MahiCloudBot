@@ -19,7 +19,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -2096,6 +2096,104 @@ async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
 
 
+# ---------------------------- پیام همگانی ----------------------------
+_BC_PENDING: dict[int, str] = {}
+_BC_TASKS: set = set()
+
+
+def list_all_user_ids() -> list[int]:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            return [int(r["user_id"]) for r in conn.execute("SELECT user_id FROM users").fetchall()]
+        finally:
+            conn.close()
+
+
+async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        await msg.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    # متن را با فرمت HTML می‌گیریم تا bold و لینک‌ها حفظ شوند
+    parts = (msg.text_html or "").split(" ", 1)
+    body = parts[1].strip() if len(parts) == 2 else ""
+    if not body:
+        await msg.reply_text(
+            "استفاده: /broadcast متن پیام\n"
+            "پیام برای همه‌ی کاربرهای ربات ارسال میشه. قبل از ارسال، پیش‌نمایش نشون داده میشه."
+        )
+        return
+    try:
+        await msg.reply_text(body, parse_mode=ParseMode.HTML)
+    except TelegramError:
+        await msg.reply_text("❌ متن HTML نامعتبره. ممکنه تگ باز یا بسته نشده باشه.")
+        return
+    _BC_PENDING[user.id] = body
+    count = len(list_all_user_ids())
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ ارسال به همه", callback_data="bc_send"),
+        InlineKeyboardButton("❌ لغو", callback_data="bc_cancel"),
+    ]])
+    await msg.reply_text(f"این پیام برای {count:,} کاربر ارسال میشه. تأیید می‌کنید؟", reply_markup=markup)
+
+
+async def _run_broadcast(bot, admin_chat_id: int, body: str) -> None:
+    ok = fail = 0
+    for uid in list_all_user_ids():
+        for attempt in range(2):
+            try:
+                await bot.send_message(chat_id=uid, text=body, parse_mode=ParseMode.HTML)
+                ok += 1
+                break
+            except RetryAfter as exc:
+                await asyncio.sleep(float(exc.retry_after) + 1)
+            except TelegramError:
+                fail += 1
+                break
+        await asyncio.sleep(0.05)
+    try:
+        await bot.send_message(
+            chat_id=admin_chat_id,
+            text=f"📣 ارسال همگانی تمام شد.\n✅ موفق: {ok:,}\n❌ ناموفق (مثلاً ربات را بلاک کرده): {fail:,}",
+        )
+    except TelegramError as exc:
+        log.warning("Could not send broadcast report: %s", exc)
+
+
+async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    user = update.effective_user
+    if not q or not user:
+        return
+    if not is_admin(user.id):
+        await q.answer("فقط مدیران", show_alert=True)
+        return
+    if q.data == "bc_cancel":
+        _BC_PENDING.pop(user.id, None)
+        await q.answer("لغو شد")
+        try:
+            await q.edit_message_text("❌ ارسال همگانی لغو شد.")
+        except TelegramError:
+            pass
+        return
+    body = _BC_PENDING.pop(user.id, "")
+    if not body:
+        await q.answer("پیامی برای ارسال نیست. دوباره /broadcast بزنید.", show_alert=True)
+        return
+    await q.answer("ارسال شروع شد")
+    try:
+        await q.edit_message_text("⏳ ارسال شروع شد. وقتی تمام شد گزارشش رو میفرستم.")
+    except TelegramError:
+        pass
+    task = asyncio.create_task(_run_broadcast(context.bot, q.message.chat_id, body))
+    _BC_TASKS.add(task)
+    task.add_done_callback(_BC_TASKS.discard)
+
+
 async def panel_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.message:
@@ -2178,6 +2276,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     user_id = q.from_user.id
+
+    if data in ("bc_send", "bc_cancel"):
+        await broadcast_callback(update, context)
+        return
 
     if data == REF_CLAIM_CALLBACK:
         if not REF_ENABLED:
@@ -2476,6 +2578,7 @@ def main() -> None:
     app.add_handler(CommandHandler("panel_test", panel_test_cmd))
     app.add_handler(CommandHandler("panel_get", panel_get_cmd))
     app.add_handler(CommandHandler("giftcreate", gift_create_cmd))
+    app.add_handler(CommandHandler("broadcast", broadcast_cmd))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
