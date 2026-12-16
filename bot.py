@@ -2073,7 +2073,7 @@ async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             text = (
                 "🎁 <b>کارت هدیه‌ای با مشخصات زیر برای شما آماده شده است:</b>\n\n"
                 f"💰 هدیه موجودی: <b>{amount:,} تومان</b>\n\n"
-                "برای فعال‌سازی روی دکمه‌ی زیر بزنید.\n\n"
+                "برای فعال‌سازی، کد زیر را در بخش «کارت هدیه» ربات وارد کنید یا روی دکمه زیر بزنید ↓\n\n"
                 f"کد: <code>{_esc(code)}</code>"
             )
             markup = InlineKeyboardMarkup(
