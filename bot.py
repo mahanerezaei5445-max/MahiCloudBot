@@ -64,22 +64,14 @@ def _env_int(name: str, default: int) -> int:
 
 ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
-# قیمت هر گیگ وایرگارد؛ اگر تنظیم نشود همان قیمت VPN است
-WG_PRICE_PER_GB = _env_int("WG_PRICE_PER_GB", 0) or PRICE_PER_GB
-
-
-# فروش وایرگارد فقط وقتی فعال است که WG_ENABLED=1 باشد (بعد از خرید حجم وایرگارد در پنل)
-WG_ENABLED = (os.getenv("WG_ENABLED", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def price_per_gb(svc: str) -> int:
-    return WG_PRICE_PER_GB if svc == "wg" else PRICE_PER_GB
+    return PRICE_PER_GB
 
 
 def _gb_price_label() -> str:
-    if WG_PRICE_PER_GB == PRICE_PER_GB:
-        return f"{PRICE_PER_GB:,} ت"
-    return f"VPN {PRICE_PER_GB:,} ت / وایرگارد {WG_PRICE_PER_GB:,} ت"
+    return f"{PRICE_PER_GB:,} ت"
 MIN_TOPUP = _env_int("MIN_TOPUP", 10000)
 CARD_NUMBER = os.getenv("CARD_NUMBER", "0000-0000-0000-0000")
 CARD_HOLDER = os.getenv("CARD_HOLDER", "نام صاحب کارت")
@@ -118,7 +110,7 @@ PANEL_VERIFY_SSL = os.getenv("PANEL_VERIFY_SSL", "1").strip() not in ("0", "fals
 # نوع سرویس: vpn (لینک اشتراک)، proxy (پروکسی تلگرام) یا wg (وایرگارد)
 PANEL_SVC = (os.getenv("PANEL_SVC", "vpn") or "vpn").strip().lower()
 # انواع سرویسی که مشتری می‌تواند انتخاب کند
-SERVICE_LABELS: dict[str, str] = {"vpn": "🛡 VPN", "wg": "🔐 وایرگارد"}
+SERVICE_LABELS: dict[str, str] = {"vpn": "🛡 VPN"}
 
 
 def _order_svc(order: dict[str, Any]) -> str:
@@ -126,6 +118,14 @@ def _order_svc(order: dict[str, Any]) -> str:
     return s if s in SERVICE_LABELS else PANEL_SVC
 # تعداد دستگاه همزمان برای هر کاربر (پنل حداکثر 10 قبول می‌کند؛ پیش‌فرض خود پنل 1 است)
 PANEL_DEVICES = max(1, min(10, int(float(os.getenv("PANEL_DEVICES", "1") or 1))))
+
+# ---------------- دعوت دوستان (رفرال) ----------------
+REF_ENABLED = (os.getenv("REF_ENABLED", "1") or "1").strip().lower() in ("1", "true", "yes", "on")
+REF_BATCH = max(1, _env_int("REF_BATCH", 10))            # هر چند دعوت موفق = یک هدیه
+REF_GIFT_GB = max(1, _env_int("REF_GIFT_GB", 20))        # حجم هر هدیه (گیگ)
+REF_GIFT_DAYS = max(0, _env_int("REF_GIFT_DAYS", 30))    # مدت هدیه (روز)؛ ۰ = بدون انقضا
+REF_CLAIM_CALLBACK = "ref_claim"
+REF_BUTTON_TEXT = "🎁 دعوت دوستان"
 
 
 def _env_json_dict(name: str) -> dict[str, Any]:
@@ -297,6 +297,29 @@ def init_db() -> None:
                     created_at INTEGER NOT NULL DEFAULT 0
                 );
 
+                CREATE TABLE IF NOT EXISTS referrals (
+                    referred_id INTEGER PRIMARY KEY,
+                    referrer_id INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS ref_pending (
+                    user_id INTEGER PRIMARY KEY,
+                    referrer_id INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS gifts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    gb INTEGER NOT NULL DEFAULT 0,
+                    days INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_id);
+                CREATE INDEX IF NOT EXISTS idx_gifts_user ON gifts(user_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
                 CREATE INDEX IF NOT EXISTS idx_services_user ON services(user_id);
                 """
@@ -495,6 +518,231 @@ def complete_order(order_id: int, link: str, panel_uid: str, service_name: str, 
             return False
         finally:
             conn.close()
+
+
+# ---------------------------- دعوت دوستان ----------------------------
+_REF_CLAIMING: set[int] = set()
+
+
+def _ref_from_start_text(text: str) -> int:
+    """از متن «/start ref_123» شناسه معرف را برمی‌گرداند؛ در غیر این صورت ۰."""
+    parts = (text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[0].split("@")[0] == "/start":
+        raw = parts[1].strip()
+        if raw.startswith("ref_") and raw[4:].isdigit():
+            return int(raw[4:])
+    return 0
+
+
+def user_exists(user_id: int) -> bool:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            return conn.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)).fetchone() is not None
+        finally:
+            conn.close()
+
+
+def save_ref_pending(user_id: int, referrer_id: int) -> None:
+    """کاربری که هنوز عضو کانال نیست و با لینک دعوت آمده را موقتاً ثبت می‌کند."""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO ref_pending (user_id, referrer_id, created_at) VALUES (?, ?, ?)",
+                (user_id, referrer_id, int(time.time())),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def pop_ref_pending(user_id: int) -> int:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT referrer_id FROM ref_pending WHERE user_id = ?", (user_id,)).fetchone()
+            conn.execute("DELETE FROM ref_pending WHERE user_id = ?", (user_id,))
+            conn.commit()
+            return int(row["referrer_id"]) if row else 0
+        finally:
+            conn.close()
+
+
+def credit_referral(referred_id: int, referrer_id: int) -> bool:
+    """ثبت یک دعوت موفق. هر کاربر فقط یک‌بار و فقط برای یک معرف حساب می‌شود."""
+    if referred_id == referrer_id:
+        return False
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if not conn.execute("SELECT 1 FROM users WHERE user_id = ?", (referrer_id,)).fetchone():
+                return False
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO referrals (referred_id, referrer_id, created_at) VALUES (?, ?, ?)",
+                (referred_id, referrer_id, int(time.time())),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        except sqlite3.Error:
+            conn.rollback()
+            log.exception("credit_referral failed (referred=%s, referrer=%s)", referred_id, referrer_id)
+            return False
+        finally:
+            conn.close()
+
+
+def referral_stats(user_id: int) -> tuple[int, int, int]:
+    """(تعداد دعوت موفق، تعداد هدیه‌های ثبت‌شده، تعداد هدیه‌ی قابل دریافت)"""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            total = conn.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id = ?", (user_id,)).fetchone()[0]
+            used = conn.execute(
+                "SELECT COUNT(*) FROM gifts WHERE user_id = ? AND status != 'failed'", (user_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    return int(total), int(used), max(0, int(total) // REF_BATCH - int(used))
+
+
+def reserve_referral_gift(user_id: int) -> int:
+    """اگر هدیه‌ی آماده باشد، یک رکورد هدیه می‌سازد و شناسه‌اش را برمی‌گرداند (در یک تراکنش)."""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            total = conn.execute("SELECT COUNT(*) FROM referrals WHERE referrer_id = ?", (user_id,)).fetchone()[0]
+            used = conn.execute(
+                "SELECT COUNT(*) FROM gifts WHERE user_id = ? AND status != 'failed'", (user_id,)
+            ).fetchone()[0]
+            if int(total) // REF_BATCH - int(used) < 1:
+                return 0
+            cur = conn.execute(
+                "INSERT INTO gifts (user_id, gb, days, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+                (user_id, REF_GIFT_GB, REF_GIFT_DAYS, int(time.time())),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+        except sqlite3.Error:
+            conn.rollback()
+            log.exception("reserve_referral_gift failed for user %s", user_id)
+            return 0
+        finally:
+            conn.close()
+
+
+def finish_referral_gift(gift_id: int, user_id: int, ok: bool, panel_uid: str = "",
+                         link: str = "", service_name: str = "") -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute("UPDATE gifts SET status = ? WHERE id = ?", ("done" if ok else "failed", gift_id))
+            if ok:
+                conn.execute(
+                    "INSERT INTO services (user_id, panel_uid, service_name, config_link, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (user_id, panel_uid, service_name, link or "", int(time.time())),
+                )
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            log.exception("finish_referral_gift failed for gift %s", gift_id)
+        finally:
+            conn.close()
+
+
+async def claim_referral_gift(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[bool, str]:
+    if user_id in _REF_CLAIMING:
+        return False, "درخواست قبلی شما در حال پردازش است؛ چند لحظه صبر کنید."
+    _REF_CLAIMING.add(user_id)
+    try:
+        gift_id = reserve_referral_gift(user_id)
+        if not gift_id:
+            return False, "هنوز هدیه‌ای برای دریافت ندارید."
+        order = {
+            "id": gift_id,
+            "user_id": user_id,
+            "gb": REF_GIFT_GB,
+            "days": REF_GIFT_DAYS,
+            "mode": "new",
+            "svc": "vpn",
+            "plan_name": "هدیه دعوت دوستان",
+            "target_panel_uid": "",
+        }
+        ok, panel_uid, link, info = await provision_or_renew_panel_service(order)
+        if not ok:
+            finish_referral_gift(gift_id, user_id, False)
+            log.error("Referral gift provision failed (gift=%s, user=%s): %s", gift_id, user_id, info)
+            return False, "ساخت هدیه ناموفق بود. لطفاً بعداً دوباره تلاش کنید یا با پشتیبانی هماهنگ کنید."
+
+        service_name = f"هدیه دعوت ({REF_GIFT_GB}GB | {_format_time_limit(REF_GIFT_DAYS)})"
+        finish_referral_gift(gift_id, user_id, True, panel_uid, link, service_name)
+
+        lines = [
+            "🎁 هدیه‌ی دعوت دوستان فعال شد.",
+            f"💾 حجم: {REF_GIFT_GB:,} گیگابایت",
+            f"🕒 زمان: {_format_time_limit(REF_GIFT_DAYS)}",
+        ]
+        if panel_uid:
+            lines.append(f"🆔 شناسه سرویس: <code>{_esc(panel_uid)}</code>")
+        if link:
+            lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
+        else:
+            lines.append("ℹ️ لینک سرویس در پنل ثبت شد؛ در صورت نیاز با پشتیبانی هماهنگ کنید.")
+        try:
+            await context.bot.send_message(chat_id=user_id, text="\n".join(lines), parse_mode=ParseMode.HTML)
+        except TelegramError as exc:
+            log.warning("Could not DM referral gift to %s: %s", user_id, exc)
+        return True, ""
+    finally:
+        _REF_CLAIMING.discard(user_id)
+
+
+async def _maybe_credit_referral(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    """برای کاربری که عضو کانال است: اگر با لینک دعوت آمده و قبلاً ثبت نشده، دعوت را حساب می‌کند."""
+    if not REF_ENABLED:
+        return
+    pending = pop_ref_pending(user_id)
+    text = update.message.text if update.message and update.message.text else ""
+    ref = pending or _ref_from_start_text(text)
+    if not ref or ref == user_id or user_exists(user_id):
+        return
+    if not credit_referral(user_id, ref):
+        return
+    total, _, ready = referral_stats(ref)
+    note = f"🎉 یک نفر با لینک دعوت شما وارد ربات شد.\n👥 تعداد دعوت‌های موفق شما: {total:,}"
+    if ready:
+        note += f"\n🎁 هدیه‌ی آماده برای دریافت دارید؛ از منوی «{REF_BUTTON_TEXT}» دریافتش کنید."
+    try:
+        await context.bot.send_message(chat_id=ref, text=note)
+    except TelegramError as exc:
+        log.info("Could not notify referrer %s: %s", ref, exc)
+
+
+async def show_referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    total, used, ready = referral_stats(user.id)
+    left = REF_BATCH - (total % REF_BATCH)
+    bot_username = (context.bot.username or "").strip()
+    link = f"https://t.me/{bot_username}?start=ref_{user.id}"
+    text = (
+        f"🎁 <b>دعوت دوستان</b>\n\n"
+        f"با هر {REF_BATCH:,} نفر که با لینک شما وارد ربات شوند، "
+        f"{REF_GIFT_GB:,} گیگ هدیه می‌گیرید.\n\n"
+        f"👥 دعوت‌های موفق: {total:,}\n"
+        f"🎁 هدیه‌های دریافت‌شده: {used:,}\n"
+        f"✅ هدیه‌ی قابل دریافت: {ready:,}\n"
+        f"⏳ تا هدیه‌ی بعدی: {left:,} نفر\n\n"
+        f"🔗 لینک دعوت شما:\n<code>{_esc(link)}</code>\n\n"
+        "دعوت وقتی حساب میشه که کسی از این لینک وارد ربات شه و عضو کانال هم باشه."
+    )
+    markup = None
+    if ready:
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("🎁 دریافت هدیه", callback_data=REF_CLAIM_CALLBACK)]])
+    await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 # ---------------------------- شارژ کیف پول ----------------------------
@@ -1052,6 +1300,9 @@ async def is_channel_member(bot: Any, user_id: int) -> bool:
 async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """اولین هندلر (گروه -1): کاربرانی که عضو کانال نیستند را متوقف می‌کند."""
     if not REQUIRED_CHANNEL:
+        user0 = update.effective_user
+        if user0:
+            await _maybe_credit_referral(update, context, user0.id)
         return
     if update.callback_query and update.callback_query.data == CHECK_JOIN_CALLBACK:
         return  # دکمه «عضو شدم» خودش بررسی می‌کند
@@ -1059,9 +1310,14 @@ async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user:
         return
     if await is_channel_member(context.bot, user.id):
+        await _maybe_credit_referral(update, context, user.id)
         return
 
     _reset_user_flow(context)
+    if update.message and not user_exists(user.id):
+        ref = _ref_from_start_text(update.message.text or "")
+        if ref and ref != user.id:
+            save_ref_pending(user.id, ref)
     if update.callback_query:
         try:
             await update.callback_query.answer("ابتدا در کانال عضو شوید.", show_alert=True)
@@ -1086,8 +1342,8 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
-    if WG_ENABLED:
-        rows.append([KeyboardButton("🔐 خرید وایرگارد")])
+    if REF_ENABLED:
+        rows.append([KeyboardButton(REF_BUTTON_TEXT)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -1171,8 +1427,6 @@ def plans_inline_keyboard(
     if mode == "renew" and base_token:
         custom_cb = f"gb_start:rn:{base_token}"
     buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه VPN (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
-    if mode != "renew" and WG_ENABLED:
-        buttons.append([InlineKeyboardButton(f"🔐 حجم دلخواه وایرگارد (هر گیگ {WG_PRICE_PER_GB:,} ت)", callback_data="gb_start:wg")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -1571,16 +1825,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await start_topup_flow(update, context, amount)
         return
 
-    if text == "🔐 خرید وایرگارد":
-        if not WG_ENABLED:
-            await msg.reply_text("خرید وایرگارد فعلاً فعال نیست.", reply_markup=main_reply_keyboard())
-            return
-        await open_custom_gb_keypad(update, context, mode="new", svc="wg")
-        return
-
     if text == "🛒 خرید سرویس":
         _reset_user_flow(context)
         await show_plans_menu(update, context, mode="buy")
+        return
+
+    if text == REF_BUTTON_TEXT and REF_ENABLED:
+        _reset_user_flow(context)
+        await show_referral_menu(update, context)
         return
 
     if text == "🔄 تمدید سرویس":
@@ -1635,7 +1887,6 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📖 <b>راهنمای استفاده از ربات:</b>\n"
         f"• از دکمه «🛒 خرید سرویس» می‌توانید حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان نامحدود و بدون محدودیت کاربر) یا پلن آماده انتخاب کنید.\n"
         "• می‌توانید از موجودی کیف پول پرداخت کنید یا عکس رسید کارت‌به‌کارت بفرستید.\n"
-        "• برای خرید وایرگارد از دکمه «🔐 خرید وایرگارد» استفاده کنید.\n"
         "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
         "• مدیران: /panel_test (تست اتصال و موجودی پنل)، /panel_get مسیر (خواندن یک آدرس پنل)."
     )
@@ -1737,6 +1988,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     user_id = q.from_user.id
 
+    if data == REF_CLAIM_CALLBACK:
+        if not REF_ENABLED:
+            return
+        ok, info = await claim_referral_gift(context, user_id)
+        if not ok:
+            await context.bot.send_message(chat_id=q.message.chat_id, text=info)
+        return
+
     if data == CHECK_JOIN_CALLBACK:
         if await is_channel_member(context.bot, user_id):
             await context.bot.send_message(
@@ -1757,8 +2016,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         tail = data.split(":", 1)[1].strip()
         if tail == "new":
             await open_custom_gb_keypad(update, context, mode="new")
-        elif tail == "wg" and WG_ENABLED:
-            await open_custom_gb_keypad(update, context, mode="new", svc="wg")
         elif tail.startswith("rn:"):
             uid_ref = tail[3:].strip()
             full_uid = _lookup_uid_ref(context, user_id, uid_ref)
