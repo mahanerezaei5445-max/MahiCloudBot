@@ -332,6 +332,14 @@ def init_db() -> None:
                     used_at INTEGER NOT NULL DEFAULT 0
                 );
 
+                CREATE TABLE IF NOT EXISTS admin_receipt_msgs (
+                    item_key TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    caption TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (item_key, chat_id)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_id);
                 CREATE INDEX IF NOT EXISTS idx_gifts_user ON gifts(user_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
@@ -1800,23 +1808,71 @@ async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> 
     log.error("Unhandled exception while processing update: %s", context.error, exc_info=context.error)
 
 
+def _record_receipt_msg(item_key: str, chat_id: int, message_id: int, caption: str) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO admin_receipt_msgs (item_key, chat_id, message_id, caption) VALUES (?, ?, ?, ?)",
+                (item_key, chat_id, message_id, caption[:1000]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+async def _finish_receipt_copies(context: ContextTypes.DEFAULT_TYPE, item_key: str, suffix: str, q) -> None:
+    """بعد از تصمیم یه مدیر، نسخه‌ی بقیه‌ی مدیرها رو هم بروز می‌کنه و دکمه‌هاشون رو برمی‌داره."""
+    keep_chat = q.message.chat_id if q and q.message else None
+    keep_msg = q.message.message_id if q and q.message else None
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT chat_id, message_id, caption FROM admin_receipt_msgs WHERE item_key = ?", (item_key,)
+            ).fetchall()
+            conn.execute("DELETE FROM admin_receipt_msgs WHERE item_key = ?", (item_key,))
+            conn.commit()
+        finally:
+            conn.close()
+    for r in rows:
+        if r["chat_id"] == keep_chat and r["message_id"] == keep_msg:
+            continue
+        try:
+            await context.bot.edit_message_caption(
+                chat_id=r["chat_id"],
+                message_id=r["message_id"],
+                caption=(r["caption"] + suffix)[:1024],
+            )
+        except TelegramError:
+            try:
+                await context.bot.edit_message_reply_markup(
+                    chat_id=r["chat_id"], message_id=r["message_id"], reply_markup=None
+                )
+            except TelegramError:
+                pass
+
+
 async def _notify_admins_photo(
     context: ContextTypes.DEFAULT_TYPE,
     file_id: str,
     caption: str,
     reply_markup: InlineKeyboardMarkup,
+    item_key: str = "",
 ) -> None:
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS is empty; receipt notification was not sent to any admin.")
         return
     for adm_id in ADMIN_IDS:
         try:
-            await context.bot.send_photo(
+            sent = await context.bot.send_photo(
                 chat_id=adm_id,
                 photo=file_id,
                 caption=caption[:1024],
                 reply_markup=reply_markup,
             )
+            if item_key and sent:
+                _record_receipt_msg(item_key, sent.chat_id, sent.message_id, caption)
         except TelegramError as exc:
             log.warning("Failed to notify admin %s: %s", adm_id, exc)
 
@@ -1850,7 +1906,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             f"👤 کاربر: {disp_name} ({user.id})\n"
             f"💵 مبلغ: {amount:,} تومان"
         )
-        await _notify_admins_photo(context, file_id, caption, admin_topup_keyboard(topup_id))
+        await _notify_admins_photo(context, file_id, caption, admin_topup_keyboard(topup_id), item_key=f"top:{topup_id}")
         return
 
     oid = _to_pos_int(context.user_data.get("active_order_id"))
@@ -1876,7 +1932,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 f"📦 سرویس: {order['plan_name']}\n"
                 f"💵 مبلغ: {_to_non_neg_int(order['amount'], 0):,} تومان"
             )
-            await _notify_admins_photo(context, file_id, caption, admin_order_keyboard(oid))
+            await _notify_admins_photo(context, file_id, caption, admin_order_keyboard(oid), item_key=f"ord:{oid}")
         else:
             await msg.reply_text("⚠️ ثبت رسید انجام نشد. لطفاً دوباره عکس را بفرستید یا با پشتیبانی تماس بگیرید.")
         return
@@ -2097,7 +2153,8 @@ async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 # ---------------------------- پیام همگانی ----------------------------
-_BC_PENDING: dict[int, str] = {}
+# فقط یک پیش‌نمایش در انتظار تأیید، و فقط یک ارسال در حال اجرا، در کل ربات
+_BC = {"seq": 0, "pending_id": 0, "pending_text": "", "pending_by": 0, "running": False}
 _BC_TASKS: set = set()
 
 
@@ -2118,6 +2175,14 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_admin(user.id):
         await msg.reply_text("این دستور مخصوص مدیران ربات است.")
         return
+    if _BC["running"]:
+        await msg.reply_text("⏳ یک ارسال همگانی در حال انجامه. تا تموم شدنش صبر کنید.")
+        return
+    if _BC["pending_id"]:
+        await msg.reply_text(
+            "یک پیش‌نمایش دیگه منتظر تأییده. اول همون رو تأیید یا لغو کنید، بعد پیام جدید بفرستید."
+        )
+        return
     # متن را با فرمت HTML می‌گیریم تا bold و لینک‌ها حفظ شوند
     parts = (msg.text_html or "").split(" ", 1)
     body = parts[1].strip() if len(parts) == 2 else ""
@@ -2132,29 +2197,40 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     except TelegramError:
         await msg.reply_text("❌ متن HTML نامعتبره. ممکنه تگ باز یا بسته نشده باشه.")
         return
-    _BC_PENDING[user.id] = body
+
+    _BC["seq"] += 1
+    _BC["pending_id"] = _BC["seq"]
+    _BC["pending_text"] = body
+    _BC["pending_by"] = user.id
     count = len(list_all_user_ids())
     markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ ارسال به همه", callback_data="bc_send"),
-        InlineKeyboardButton("❌ لغو", callback_data="bc_cancel"),
+        InlineKeyboardButton("✅ ارسال به همه", callback_data=f"bc_send:{_BC['pending_id']}"),
+        InlineKeyboardButton("❌ لغو", callback_data=f"bc_cancel:{_BC['pending_id']}"),
     ]])
-    await msg.reply_text(f"این پیام برای {count:,} کاربر ارسال میشه. تأیید می‌کنید؟", reply_markup=markup)
+    await msg.reply_text(
+        f"این پیام برای {count:,} کاربر ارسال میشه. تأیید می‌کنید؟\n"
+        "با تأیید هر مدیری، پیام فقط یک بار ارسال میشه و بقیه دیگه نمی‌تونن دوباره بفرستنش.",
+        reply_markup=markup,
+    )
 
 
 async def _run_broadcast(bot, admin_chat_id: int, body: str) -> None:
     ok = fail = 0
-    for uid in list_all_user_ids():
-        for attempt in range(2):
-            try:
-                await bot.send_message(chat_id=uid, text=body, parse_mode=ParseMode.HTML)
-                ok += 1
-                break
-            except RetryAfter as exc:
-                await asyncio.sleep(float(exc.retry_after) + 1)
-            except TelegramError:
-                fail += 1
-                break
-        await asyncio.sleep(0.05)
+    try:
+        for uid in list_all_user_ids():
+            for _attempt in range(2):
+                try:
+                    await bot.send_message(chat_id=uid, text=body, parse_mode=ParseMode.HTML)
+                    ok += 1
+                    break
+                except RetryAfter as exc:
+                    await asyncio.sleep(float(exc.retry_after) + 1)
+                except TelegramError:
+                    fail += 1
+                    break
+            await asyncio.sleep(0.05)
+    finally:
+        _BC["running"] = False
     try:
         await bot.send_message(
             chat_id=admin_chat_id,
@@ -2172,26 +2248,104 @@ async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_admin(user.id):
         await q.answer("فقط مدیران", show_alert=True)
         return
-    if q.data == "bc_cancel":
-        _BC_PENDING.pop(user.id, None)
+    action, _, raw_id = (q.data or "").partition(":")
+    try:
+        req_id = int(raw_id)
+    except ValueError:
+        req_id = 0
+
+    # اگر این درخواست دیگه در انتظار نیست (تأیید یا لغو شده، یا پیام جدیدتری جاش اومده)
+    if req_id != _BC["pending_id"] or not _BC["pending_id"]:
+        await q.answer("این درخواست قبلاً تأیید یا لغو شده است.", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except TelegramError:
+            pass
+        return
+
+    if action == "bc_cancel":
+        _BC["pending_id"] = 0
+        _BC["pending_text"] = ""
         await q.answer("لغو شد")
         try:
             await q.edit_message_text("❌ ارسال همگانی لغو شد.")
         except TelegramError:
             pass
         return
-    body = _BC_PENDING.pop(user.id, "")
-    if not body:
-        await q.answer("پیامی برای ارسال نیست. دوباره /broadcast بزنید.", show_alert=True)
+
+    if action == "bc_send":
+        body = _BC["pending_text"]
+        # قفل: از همین لحظه هیچ مدیر دیگه‌ای نمی‌تونه همین پیام رو تأیید کنه
+        _BC["pending_id"] = 0
+        _BC["pending_text"] = ""
+        _BC["running"] = True
+        await q.answer("ارسال شروع شد")
+        try:
+            await q.edit_message_text(
+                f"⏳ ارسال شروع شد توسط یکی از مدیران. گزارشش بعد از تموم شدن میاد."
+            )
+        except TelegramError:
+            pass
+        task = asyncio.create_task(_run_broadcast(context.bot, q.message.chat_id, body))
+        _BC_TASKS.add(task)
+        task.add_done_callback(_BC_TASKS.discard)
+
+
+# ---------------------------- لینک اشتراک مشتری (فقط مدیر) ----------------------------
+def resolve_user_ref(raw: str) -> int:
+    """شناسه‌ی عددی یا @username را به user_id تبدیل می‌کند؛ اگه پیدا نشد ۰."""
+    raw = (raw or "").strip()
+    if raw.lstrip("-").isdigit():
+        return int(raw)
+    if raw.startswith("@"):
+        uname = raw[1:].strip().lower()
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT user_id FROM users WHERE LOWER(username) = ? LIMIT 1", (uname,)
+                ).fetchone()
+                return int(row["user_id"]) if row else 0
+            finally:
+                conn.close()
+    return 0
+
+
+async def user_sub_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
         return
-    await q.answer("ارسال شروع شد")
-    try:
-        await q.edit_message_text("⏳ ارسال شروع شد. وقتی تمام شد گزارشش رو میفرستم.")
-    except TelegramError:
-        pass
-    task = asyncio.create_task(_run_broadcast(context.bot, q.message.chat_id, body))
-    _BC_TASKS.add(task)
-    task.add_done_callback(_BC_TASKS.discard)
+    if not is_admin(user.id):
+        await msg.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    if not context.args:
+        await msg.reply_text("استفاده: /usersub شناسه_کاربر یا @username\nمثال: /usersub 123456789")
+        return
+    target = resolve_user_ref(str(context.args[0]).translate(_DIGIT_MAP))
+    if not target:
+        await msg.reply_text("کاربری با این مشخصات پیدا نشد.")
+        return
+    services = list_user_services(target)
+    if not services:
+        await msg.reply_text(f"کاربر <code>{target}</code> هنوز سرویسی نداره.", parse_mode=ParseMode.HTML)
+        return
+    lines = [f"🔗 سرویس‌های کاربر <code>{target}</code> ({len(services)} تا):"]
+    for sv in services:
+        link = sv.get("config_link") or ""
+        lines.append("")
+        lines.append(f"🛡 <b>{_esc(sv.get('service_name') or 'سرویس')}</b>")
+        lines.append(f"🆔 <code>{_esc(sv.get('panel_uid') or '-')}</code>")
+        lines.append(f"<code>{_esc(link)}</code>" if link else "⚠️ لینکی ثبت نشده")
+    # پیام تلگرام حداکثر ۴۰۹۶ کاراکتر داره، پس اگه طولانی بود تکه‌تکه می‌فرستیم
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 3500:
+            await msg.reply_text(chunk, parse_mode=ParseMode.HTML)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await msg.reply_text(chunk, parse_mode=ParseMode.HTML)
 
 
 async def panel_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2277,7 +2431,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     user_id = q.from_user.id
 
-    if data in ("bc_send", "bc_cancel"):
+    if data.startswith("bc_"):
         await broadcast_callback(update, context)
         return
 
@@ -2496,6 +2650,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await q.message.reply_text(f"⚠️ خطای داخلی در فعال‌سازی سفارش #{item_id}:\n{exc}")
                 return
             if ok:
+                await _finish_receipt_copies(context, f"ord:{item_id}", "\n\n✅ توسط یکی از مدیرها تایید و فعال شد", q)
                 await _safe_edit_caption(
                     q, (q.message.caption or "") + f"\n\n✅ تایید و فعال شد ({msg_txt})"
                 )
@@ -2515,6 +2670,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         )
                     except TelegramError:
                         pass
+                await _finish_receipt_copies(context, f"ord:{item_id}", "\n\n❌ توسط یکی از مدیرها رد شد", q)
                 await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
             else:
                 await q.message.reply_text(f"⚠️ سفارش #{item_id} قبلاً تعیین وضعیت شده یا پیدا نشد.")
@@ -2534,6 +2690,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         )
                     except TelegramError:
                         pass
+                await _finish_receipt_copies(context, f"top:{item_id}", "\n\n✅ توسط یکی از مدیرها تایید شد", q)
                 await _safe_edit_caption(q, (q.message.caption or "") + "\n\n✅ شارژ تایید شد.")
             else:
                 await q.message.reply_text(f"⚠️ شارژ #{item_id} قبلاً تعیین وضعیت شده یا پیدا نشد.")
@@ -2551,6 +2708,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         )
                     except TelegramError:
                         pass
+                await _finish_receipt_copies(context, f"top:{item_id}", "\n\n❌ توسط یکی از مدیرها رد شد", q)
                 await _safe_edit_caption(q, (q.message.caption or "") + "\n\n❌ رد شد.")
             else:
                 await q.message.reply_text(f"⚠️ شارژ #{item_id} قبلاً تعیین وضعیت شده یا پیدا نشد.")
@@ -2579,6 +2737,7 @@ def main() -> None:
     app.add_handler(CommandHandler("panel_get", panel_get_cmd))
     app.add_handler(CommandHandler("giftcreate", gift_create_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
+    app.add_handler(CommandHandler("usersub", user_sub_cmd))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
