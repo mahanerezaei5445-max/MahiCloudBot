@@ -126,6 +126,9 @@ REF_GIFT_GB = max(1, _env_int("REF_GIFT_GB", 20))        # حجم هر هدیه 
 REF_GIFT_DAYS = max(0, _env_int("REF_GIFT_DAYS", 30))    # مدت هدیه (روز)؛ ۰ = بدون انقضا
 REF_CLAIM_CALLBACK = "ref_claim"
 REF_BUTTON_TEXT = "🎁 دعوت دوستان"
+GIFT_CARD_BUTTON = "🎁 کارت هدیه"
+GIFT_MAX_FAILS = 5
+GIFT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def _env_json_dict(name: str) -> dict[str, Any]:
@@ -318,6 +321,15 @@ def init_db() -> None:
                     created_at INTEGER NOT NULL DEFAULT 0
                 );
 
+                CREATE TABLE IF NOT EXISTS gift_codes (
+                    code TEXT PRIMARY KEY,
+                    amount INTEGER NOT NULL,
+                    created_by INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0,
+                    used_by INTEGER NOT NULL DEFAULT 0,
+                    used_at INTEGER NOT NULL DEFAULT 0
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_id);
                 CREATE INDEX IF NOT EXISTS idx_gifts_user ON gifts(user_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
@@ -381,6 +393,68 @@ def adjust_wallet_balance(user_id: int, delta: int) -> bool:
             )
             conn.commit()
             return cur.rowcount == 1
+        finally:
+            conn.close()
+
+
+# ---------------------------- کارت هدیه ----------------------------
+def _new_gift_code() -> str:
+    import secrets
+    return "GC-" + "".join(secrets.choice(GIFT_CODE_ALPHABET) for _ in range(12))
+
+
+def create_gift_codes(amount: int, count: int, created_by: int) -> list[str]:
+    codes: list[str] = []
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            now = int(time.time())
+            for _ in range(count):
+                for _attempt in range(5):
+                    code = _new_gift_code()
+                    try:
+                        conn.execute(
+                            "INSERT INTO gift_codes (code, amount, created_by, created_at) VALUES (?, ?, ?, ?)",
+                            (code, amount, created_by, now),
+                        )
+                        codes.append(code)
+                        break
+                    except sqlite3.IntegrityError:
+                        continue
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            log.exception("create_gift_codes failed")
+            return []
+        finally:
+            conn.close()
+    return codes
+
+
+def redeem_gift_code(code: str, user_id: int) -> tuple[bool, int, str]:
+    """کد را برای اولین نفری که بزند ثبت و مبلغش را به کیف پول اضافه می‌کند (یک تراکنش)."""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "UPDATE gift_codes SET used_by = ?, used_at = ? WHERE code = ? AND used_by = 0",
+                (user_id, int(time.time()), code),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                exists = conn.execute("SELECT used_by FROM gift_codes WHERE code = ?", (code,)).fetchone()
+                if exists is None:
+                    return False, 0, "این کد معتبر نیست."
+                return False, 0, "این کد قبلاً استفاده شده است."
+            row = conn.execute("SELECT amount FROM gift_codes WHERE code = ?", (code,)).fetchone()
+            amount = int(row["amount"])
+            conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+            conn.commit()
+            return True, amount, ""
+        except sqlite3.Error:
+            conn.rollback()
+            log.exception("redeem_gift_code failed")
+            return False, 0, "خطا در ثبت کد؛ دوباره تلاش کنید."
         finally:
             conn.close()
 
@@ -1343,7 +1417,9 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
     if REF_ENABLED:
-        rows.append([KeyboardButton(REF_BUTTON_TEXT)])
+        rows.append([KeyboardButton(REF_BUTTON_TEXT), KeyboardButton(GIFT_CARD_BUTTON)])
+    else:
+        rows.append([KeyboardButton(GIFT_CARD_BUTTON)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -1816,6 +1892,31 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     text = msg.text.strip()
     state = context.user_data.get("state", "")
 
+    if state == "waiting_gift_code":
+        context.user_data["state"] = ""
+        code = text.translate(_DIGIT_MAP).replace(" ", "").upper()
+        fails = int(context.user_data.get("gift_fails") or 0)
+        if fails >= GIFT_MAX_FAILS:
+            await msg.reply_text("تعداد تلاش‌های ناموفق زیاد بود. بعداً دوباره امتحان کنید.", reply_markup=main_reply_keyboard())
+            return
+        ok, amount, err = redeem_gift_code(code, user.id)
+        if not ok:
+            context.user_data["gift_fails"] = fails + 1
+            await msg.reply_text(f"❌ {err}", reply_markup=main_reply_keyboard())
+            return
+        bal = get_wallet_balance(user.id)
+        await msg.reply_text(
+            f"✅ کارت هدیه فعال شد و {amount:,} تومان به کیف پولتون اضافه شد.\n💰 موجودی فعلی: {bal:,} تومان",
+            reply_markup=main_reply_keyboard(),
+        )
+        return
+
+    if text == GIFT_CARD_BUTTON:
+        _reset_user_flow(context)
+        context.user_data["state"] = "waiting_gift_code"
+        await msg.reply_text("🎁 کد کارت هدیه را بفرستید. برای لغو /cancel بزنید.")
+        return
+
     if state == "waiting_custom_topup":
         digits = text.translate(_DIGIT_MAP).replace(",", "").replace("٬", "").replace(" ", "")
         amount = _to_pos_int(digits)
@@ -1903,6 +2004,35 @@ async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     _reset_user_flow(context)
     if update.message:
         await update.message.reply_text("عملیات جاری لغو شد.", reply_markup=main_reply_keyboard())
+
+
+async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        await msg.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    args = context.args or []
+    usage = "استفاده: /giftcreate مبلغ_به_تومان [تعداد]\nمثال: /giftcreate 500000 10"
+    if not args:
+        await msg.reply_text(usage)
+        return
+    amount = _to_pos_int(str(args[0]).translate(_DIGIT_MAP).replace(",", ""))
+    count = 1
+    if len(args) >= 2:
+        count = _to_pos_int(str(args[1]).translate(_DIGIT_MAP)) or 0
+    if not amount or not (1 <= count <= 50):
+        await msg.reply_text(usage)
+        return
+    codes = create_gift_codes(amount, count, user.id)
+    if not codes:
+        await msg.reply_text("ساخت کدها ناموفق بود.")
+        return
+    lines = [f"🎁 {len(codes)} کارت هدیه‌ی {amount:,} تومانی ساخته شد:"]
+    lines += [f"<code>{c}</code>" for c in codes]
+    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def panel_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2284,6 +2414,7 @@ def main() -> None:
     app.add_handler(CommandHandler("cancel", cancel_flow))
     app.add_handler(CommandHandler("panel_test", panel_test_cmd))
     app.add_handler(CommandHandler("panel_get", panel_get_cmd))
+    app.add_handler(CommandHandler("giftcreate", gift_create_cmd))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
