@@ -2200,6 +2200,7 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     lines = ["📱 <b>سرویس‌های ثبت‌شده شما:</b>\n"]
+    buttons: list[list[InlineKeyboardButton]] = []
     for idx, s in enumerate(services[:10], start=1):
         lines.append(f"{idx}. <b>{_esc(s['service_name'])}</b>")
         lines.append(f"   شناسه: <code>{_esc(s['panel_uid'])}</code>")
@@ -2208,8 +2209,16 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             lines.append(f"   {_esc(_usage_line(usage))}")
         if s.get("config_link"):
             lines.append(f"   لینک: <code>{_esc(s['config_link'])}</code>")
+        token = _register_uid_ref(context, str(s["panel_uid"]))
+        buttons.append([InlineKeyboardButton(
+            f"📊 حجم و انقضای {str(s['service_name'])[:24]}", callback_data=f"svc_usage:{token}"
+        )])
     if update.message:
-        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
 
 
 async def show_renew_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3111,6 +3120,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         plan_id = _to_pos_int(data.split(":", 1)[1])
         if plan_id is not None:
             await begin_buy(update, context, plan_id, mode="new")
+        return
+
+    if data.startswith("svc_usage:"):
+        token = data.split(":", 1)[1]
+        uid = _lookup_uid_ref(context, user_id, token)
+        if not uid or not resolve_user_service_uid(user_id, uid):
+            await q.message.reply_text("❌ این سرویس دیگر در حساب شما پیدا نشد.")
+            return
+        usage = await fetch_service_usage(uid)
+        if usage:
+            text = "📊 " + _usage_line(usage)
+        else:
+            text = "📊 اطلاعات حجم و انقضا فعلاً از پنل در دسترس نیست. کمی بعد دوباره امتحان کنید."
+        await q.message.reply_text(text)
         return
 
     if data.startswith("rns:"):
