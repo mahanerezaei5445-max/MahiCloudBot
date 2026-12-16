@@ -1781,7 +1781,6 @@ async def _post_shutdown(app: Application) -> None:
 
 async def _background_loop(bot: Any) -> None:
     await asyncio.sleep(30)
-    last_backup = 0.0  # بعد از هر بالا آمدن یک پشتیبان می‌فرسته
     while True:
         try:
             await _usage_check_once(bot)
@@ -1796,9 +1795,11 @@ async def _background_loop(bot: Any) -> None:
         except Exception:  # noqa: BLE001
             log.exception("inactive check failed")
         try:
-            if time.time() - last_backup >= BACKUP_INTERVAL_SEC:
+            # پشتیبان فقط یک بار در بازه‌ی BACKUP_INTERVAL_SEC (پیش‌فرض ۲۴ ساعت)، نه با هر ری‌استارت
+            last_ts = float(get_setting("last_backup_ts", "0") or 0)
+            if time.time() - last_ts >= BACKUP_INTERVAL_SEC:
                 await _backup_once(bot)
-                last_backup = time.time()
+                set_setting("last_backup_ts", str(time.time()))
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
