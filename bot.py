@@ -1735,7 +1735,7 @@ async def maintenance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 BOT_DESCRIPTION = (
     "به Mahi Cloud خوش اومدی 🌊\n"
-    "فیلترشکن و کانفیگ سریع و پایدار برای V2rayNG، V2Box و NPV Tunnel.\n"
+    "فیلترشکن و کانفیگ سریع و پایدار برای V2rayNG و V2Box.\n"
     "برای شروع دکمه‌ی Start رو بزن 🚀\n"
     "🎁 با دعوت دوستانت گیگ رایگان بگیر."
 )
