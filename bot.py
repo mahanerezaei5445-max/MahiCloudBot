@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 from telegram import (
+    BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -130,6 +131,7 @@ REF_GIFT_DAYS = max(0, _env_int("REF_GIFT_DAYS", 30))    # مدت هدیه (رو
 REF_CLAIM_CALLBACK = "ref_claim"
 REF_BUTTON_TEXT = "🎁 دعوت دوستان"
 GIFT_CARD_BUTTON = "🎁 کارت هدیه"
+ADMIN_PANEL_BUTTON = "⚙️ مدیریت"
 GIFT_MAX_FAILS = 5
 # اگه ۰ باشه، دکمه‌ی کارت هدیه فقط برای مدیران دیده میشه؛ اگه ۱ باشه برای همه
 GIFT_CARD_PUBLIC = (os.getenv("GIFT_CARD_PUBLIC", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
@@ -142,6 +144,8 @@ CHECK_INTERVAL_SEC = max(60, _env_int("CHECK_INTERVAL_SEC", 3600))
 BACKUP_INTERVAL_SEC = max(3600, _env_int("BACKUP_INTERVAL_SEC", 86400))
 ANNOUNCE_CHAT = (os.getenv("ANNOUNCE_CHAT", "") or REQUIRED_CHANNEL or "").strip()
 MAINTENANCE_DEFAULT_MIN = max(1, _env_int("MAINTENANCE_DEFAULT_MIN", 10))
+# اعلان خودکار موقع ری‌استارت/آپدیت (فقط کانال). 0 = خاموش؛ دستی /maintenance همچنان کار می‌کند
+AUTO_ANNOUNCE = (os.getenv("AUTO_ANNOUNCE", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
 INACTIVE_DAYS = max(1, _env_int("INACTIVE_DAYS", 3))
 
 
@@ -1458,19 +1462,28 @@ def parse_usage(data: dict[str, Any], now: float | None = None) -> dict[str, Any
     return out
 
 
-async def fetch_service_usage(panel_uid: str) -> dict[str, Any] | None:
-    if not panel_uid or not str(panel_uid).isdigit():
+_USAGE_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+USAGE_CACHE_TTL = 120.0
+
+
+async def fetch_service_usage(panel_uid: str, fresh: bool = False) -> dict[str, Any] | None:
+    key = str(panel_uid)
+    if not key or not key.isdigit():
         return None
+    cached = _USAGE_CACHE.get(key)
+    if not fresh and cached and time.time() - cached[0] < USAGE_CACHE_TTL:
+        return cached[1]
     try:
-        data = await _fetch_panel_client(str(panel_uid))
+        data = await _fetch_panel_client(key)
     except Exception:  # noqa: BLE001
-        log.exception("usage fetch failed for %s", panel_uid)
+        log.exception("usage fetch failed for %s", key)
         return None
-    if not data:
-        return None
-    usage = parse_usage(data)
-    if usage["total_gb"] is None and usage["days_left"] is None and not usage["expired"]:
-        return None
+    usage: dict[str, Any] | None = None
+    if data:
+        parsed = parse_usage(data)
+        if parsed["total_gb"] is not None or parsed["days_left"] is not None or parsed["expired"]:
+            usage = parsed
+    _USAGE_CACHE[key] = (time.time(), usage)
     return usage
 
 
@@ -1526,7 +1539,7 @@ async def _usage_check_once(bot: Any) -> int:
     username = str(getattr(bot, "username", "") or "")
     sent = 0
     for svc in _all_services():
-        usage = await fetch_service_usage(str(svc["panel_uid"]))
+        usage = await fetch_service_usage(str(svc["panel_uid"]), fresh=True)
         await asyncio.sleep(0.3)
         if usage is None:
             continue
@@ -1656,8 +1669,16 @@ async def _announce(bot: Any, text: str) -> bool:
         return False
 
 
+def _ignore_non_private(update: Update) -> bool:
+    """ربات فقط در چت خصوصی جواب می‌ده؛ گروه و کانال رو بی‌صدا نادیده می‌گیره."""
+    chat = update.effective_chat
+    return bool(chat and chat.type != "private")
+
+
 async def maintenance_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """در حالت تعمیر، کاربرهای عادی پیام می‌گیرن؛ مدیرها همچنان کار می‌کنن."""
+    if _ignore_non_private(update):
+        raise ApplicationHandlerStop
     if not maintenance_active():
         return
     user = update.effective_user
@@ -1712,18 +1733,43 @@ async def maintenance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+BOT_DESCRIPTION = (
+    "به Mahi Cloud خوش اومدی 🌊\n"
+    "فیلترشکن و کانفیگ سریع و پایدار برای V2rayNG، V2Box و NPV Tunnel.\n"
+    "برای شروع دکمه‌ی Start رو بزن 🚀\n"
+    "🎁 با دعوت دوستانت گیگ رایگان بگیر."
+)
+BOT_SHORT_DESCRIPTION = "فیلترشکن و کانفیگ سریع و پایدار 🌊"
+
+
+async def _apply_bot_profile(bot: Any) -> None:
+    """توضیح ربات (صفحه‌ی اول قبل از Start) و منوی دستورات رو تنظیم می‌کنه."""
+    try:
+        await bot.set_my_description(description=BOT_DESCRIPTION[:512])
+        await bot.set_my_short_description(short_description=BOT_SHORT_DESCRIPTION[:120])
+        await bot.set_my_commands([
+            BotCommand("start", "شروع"),
+            BotCommand("help", "راهنما"),
+            BotCommand("support", "پشتیبانی"),
+        ])
+    except TelegramError as exc:
+        log.warning("bot profile not applied: %s", exc)
+
+
 async def _post_init(app: Application) -> None:
+    await _apply_bot_profile(app.bot)
     if get_setting("pending_return_notice") == "1":
         set_setting("pending_return_notice", "0")
+        if AUTO_ANNOUNCE and not maintenance_active():
+            await _announce(app.bot, MAINT_BACK_TEXT)
         set_setting("maintenance_until", "0")
-        await _announce(app.bot, MAINT_BACK_TEXT)
     app.bot_data["bg_task"] = asyncio.create_task(_background_loop(app.bot))
 
 
 async def _post_shutdown(app: Application) -> None:
     # اگه این ری‌استارت آپدیت باشه، بعد از بالا اومدن دوباره اعلان برگشت فرستاده می‌شه
-    set_setting("pending_return_notice", "1")
-    if not maintenance_active():
+    set_setting("pending_return_notice", "1" if AUTO_ANNOUNCE else "0")
+    if AUTO_ANNOUNCE and not maintenance_active():
         try:
             await asyncio.wait_for(_announce(app.bot, MAINT_RESTART_TEXT), timeout=5)
         except Exception:  # noqa: BLE001
@@ -1844,6 +1890,83 @@ async def _inactive_check_once(bot: Any) -> int:
     return sent
 
 
+# ------------------------------------------------------------------
+# پنل مدیریت با دکمه (فقط ادمین‌ها)
+# ------------------------------------------------------------------
+def _admin_panel_text() -> str:
+    if maintenance_active():
+        mins = max(1, int((maintenance_until() - time.time() + 59) // 60))
+        maint = f"🔧 روشن (حدود {mins} دقیقه مونده)"
+    else:
+        maint = "✅ خاموش"
+    sticker = "فعال" if get_setting("anim_sticker", "") else "غیرفعال"
+    return (
+        "⚙️ <b>پنل مدیریت</b>\n\n"
+        f"حالت تعمیر: {maint}\n"
+        f"استیکر خودکار: {sticker}\n"
+        f"هشدار مصرف: {USAGE_WARN_PERCENT}٪ | هشدار انقضا: {EXPIRY_WARN_DAYS} روز\n"
+        f"یادآوری خرید بعد از: {INACTIVE_DAYS} روز بی‌خریدی"
+    )
+
+
+def _admin_panel_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💾 پشتیبان الان", callback_data="adm:backup")],
+        [
+            InlineKeyboardButton("🔧 تعمیر ۵ دقیقه", callback_data="adm:maint:5"),
+            InlineKeyboardButton("🔧 تعمیر ۱۰ دقیقه", callback_data="adm:maint:10"),
+        ],
+        [InlineKeyboardButton("✅ خاموش کردن تعمیر", callback_data="adm:maint:0")],
+        [InlineKeyboardButton("🔄 بروزرسانی وضعیت", callback_data="adm:refresh")],
+    ])
+
+
+async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        await msg.reply_text("این بخش مخصوص مدیران ربات است.")
+        return
+    await msg.reply_text(_admin_panel_text(), parse_mode=ParseMode.HTML, reply_markup=_admin_panel_markup())
+
+
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q or not q.from_user:
+        return
+    if not is_admin(q.from_user.id):
+        await q.message.reply_text("این بخش مخصوص مدیران ربات است.")
+        return
+    action = (q.data or "").split(":", 2)
+    kind = action[1] if len(action) > 1 else ""
+    arg = action[2] if len(action) > 2 else ""
+
+    if kind == "backup":
+        count = await _backup_once(context.bot)
+        await q.message.reply_text(f"✅ پشتیبان برای {count} مدیر ارسال شد.")
+        return
+    if kind == "maint":
+        minutes = int(arg or 0) if (arg or "0").isdigit() else 0
+        if minutes <= 0:
+            set_setting("maintenance_until", "0")
+            ok = await _announce(context.bot, MAINT_BACK_TEXT)
+            await q.message.reply_text("حالت تعمیر خاموش شد." + (" اعلان کانال ارسال شد." if ok else ""))
+        else:
+            minutes = min(180, minutes)
+            set_setting("maintenance_until", str(time.time() + minutes * 60))
+            ok = await _announce(context.bot, MAINT_CHANNEL_TEXT.format(m=minutes))
+            await q.message.reply_text(
+                f"حالت تعمیر روشن شد ({minutes} دقیقه)." + (" اعلان کانال ارسال شد." if ok else " اعلان کانال ارسال نشد.")
+            )
+    # بعد از هر کار، پنل رو تازه نشون بده
+    try:
+        await q.edit_message_text(_admin_panel_text(), parse_mode=ParseMode.HTML, reply_markup=_admin_panel_markup())
+    except TelegramError:
+        pass
+
+
 _FULFILLING: set[int] = set()
 _WALLET_PAYING: set[int] = set()
 
@@ -1916,7 +2039,6 @@ JOIN_PROMPT_TEXT = (
     "🔒 برای استفاده از ربات ابتدا باید در کانال ما عضو شوید.\n"
     "بعد از عضویت، دکمه «✅ عضو شدم» را بزنید."
 )
-MEMBERSHIP_ERROR_TEXT = "⚠️ بررسی عضویت شما موقتاً انجام نشد. چند دقیقه بعد دوباره امتحان کنید."
 NOT_YET_MEMBER_TEXT = (
     "هنوز عضو کانال نشده‌اید. ابتدا عضو شوید و سپس دوباره دکمه «✅ عضو شدم» را بزنید."
 )
@@ -1939,49 +2061,24 @@ def _join_prompt_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-_MEMBERSHIP_ERR_ALERT_AT: dict[str, float] = {}
-
-
-async def membership_state(bot: Any, user_id: int) -> str:
-    """'member' | 'not_member' | 'error' (خطای بررسی، نه عدم عضویت)."""
+async def is_channel_member(bot: Any, user_id: int) -> bool:
     if not REQUIRED_CHANNEL or is_admin(user_id):
-        return "member"
+        return True
     try:
         member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=user_id)
     except TelegramError as exc:
+        # اگر ربات ادمین کانال نباشد یا کانال اشتباه باشد، کاربران قفل می‌مانند و خطا در لاگ ثبت می‌شود
         log.error("Channel membership check failed (channel=%s, user=%s): %s", REQUIRED_CHANNEL, user_id, exc)
-        await _alert_admins_membership_error(bot, str(exc))
-        return "error"
+        return False
     if member.status == "restricted":
-        return "member" if getattr(member, "is_member", False) else "not_member"
-    return "member" if member.status in _MEMBER_STATUSES else "not_member"
-
-
-async def _alert_admins_membership_error(bot: Any, err: str) -> None:
-    """به ادمین‌ها خبر بده که بررسی عضویت خراب است (حداکثر هر ۱۰ دقیقه یک بار)."""
-    now = time.time()
-    if now - _MEMBERSHIP_ERR_ALERT_AT.get(err, 0) < 600:
-        return
-    _MEMBERSHIP_ERR_ALERT_AT[err] = now
-    text = (
-        "⚠️ بررسی عضویت کانال ناموفق بود.\n"
-        f"کانال تنظیم‌شده: {REQUIRED_CHANNEL}\n"
-        f"خطا: {err}\n"
-        "ربات را ادمین کانال کنید و مقدار REQUIRED_CHANNEL را بررسی کنید."
-    )
-    for adm in ADMIN_IDS:
-        try:
-            await bot.send_message(chat_id=adm, text=text)
-        except TelegramError:
-            pass
-
-
-async def is_channel_member(bot: Any, user_id: int) -> bool:
-    return await membership_state(bot, user_id) == "member"
+        return bool(getattr(member, "is_member", False))
+    return member.status in _MEMBER_STATUSES
 
 
 async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """اولین هندلر (گروه -1): کاربرانی که عضو کانال نیستند را متوقف می‌کند."""
+    if _ignore_non_private(update):
+        raise ApplicationHandlerStop
     if not REQUIRED_CHANNEL:
         user0 = update.effective_user
         if user0:
@@ -1992,8 +2089,7 @@ async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user = update.effective_user
     if not user:
         return
-    state = await membership_state(context.bot, user.id)
-    if state == "member":
+    if await is_channel_member(context.bot, user.id):
         await _maybe_credit_referral(update, context, user.id)
         return
 
@@ -2010,14 +2106,11 @@ async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat = update.effective_chat
     if chat:
         try:
-            if state == "error":
-                await context.bot.send_message(chat_id=chat.id, text=MEMBERSHIP_ERROR_TEXT)
-            else:
-                await context.bot.send_message(
-                    chat_id=chat.id,
-                    text=JOIN_PROMPT_TEXT,
-                    reply_markup=_join_prompt_markup(),
-                )
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=JOIN_PROMPT_TEXT,
+                reply_markup=_join_prompt_markup(),
+            )
         except TelegramError as exc:
             log.warning("Could not send join prompt to %s: %s", user.id, exc)
     raise ApplicationHandlerStop
@@ -2036,6 +2129,8 @@ def main_reply_keyboard(update: Any = None) -> ReplyKeyboardMarkup:
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
     row = []
+    if is_admin(user_id):
+        row.append(KeyboardButton(ADMIN_PANEL_BUTTON))
     if REF_ENABLED:
         row.append(KeyboardButton(REF_BUTTON_TEXT))
     if _gift_visible(user_id):
@@ -2231,12 +2326,13 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await update.message.reply_text("📭 شما هنوز سرویس فعالی در ربات ثبت نکرده‌اید.")
         return
 
+    shown = services[:10]
+    usages = await asyncio.gather(*(fetch_service_usage(str(s["panel_uid"])) for s in shown))
     lines = ["📱 <b>سرویس‌های ثبت‌شده شما:</b>\n"]
     buttons: list[list[InlineKeyboardButton]] = []
-    for idx, s in enumerate(services[:10], start=1):
+    for idx, (s, usage) in enumerate(zip(shown, usages), start=1):
         lines.append(f"{idx}. <b>{_esc(s['service_name'])}</b>")
         lines.append(f"   شناسه: <code>{_esc(s['panel_uid'])}</code>")
-        usage = await fetch_service_usage(str(s["panel_uid"]))
         if usage:
             lines.append(f"   {_esc(_usage_line(usage))}")
         if s.get("config_link"):
@@ -2611,6 +2707,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if text == "🛒 خرید سرویس":
         _reset_user_flow(context)
         await show_plans_menu(update, context, mode="buy")
+        return
+
+    if text == ADMIN_PANEL_BUTTON and is_admin(user.id):
+        _reset_user_flow(context)
+        await show_admin_panel(update, context)
         return
 
     if text == REF_BUTTON_TEXT and REF_ENABLED:
@@ -3057,6 +3158,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await broadcast_callback(update, context)
         return
 
+    if data.startswith("adm:"):
+        await admin_callback(update, context)
+        return
+
     if data == REF_CLAIM_CALLBACK:
         if not REF_ENABLED:
             return
@@ -3066,11 +3171,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CHECK_JOIN_CALLBACK:
-        state = await membership_state(context.bot, user_id)
-        if state == "error":
-            await context.bot.send_message(chat_id=q.message.chat_id, text=MEMBERSHIP_ERROR_TEXT)
-            return
-        if state == "member":
+        if await is_channel_member(context.bot, user_id):
             await context.bot.send_message(
                 chat_id=q.message.chat_id,
                 text="✅ عضویت شما تأیید شد. حالا می‌توانید از ربات استفاده کنید.",
@@ -3164,7 +3265,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not uid or not resolve_user_service_uid(user_id, uid):
             await q.message.reply_text("❌ این سرویس دیگر در حساب شما پیدا نشد.")
             return
-        usage = await fetch_service_usage(uid)
+        usage = await fetch_service_usage(uid, fresh=True)
         if usage:
             text = "📊 " + _usage_line(usage)
         else:
@@ -3390,6 +3491,7 @@ def main() -> None:
     app.add_handler(CommandHandler("maintenance", maintenance_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
     app.add_handler(CommandHandler("stickeroff", stickeroff_cmd))
+    app.add_handler(CommandHandler("admin", lambda u, c: show_admin_panel(u, c)))
     app.add_handler(MessageHandler(filters.Sticker.ALL, sticker_capture))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
