@@ -1,12 +1,15 @@
 import asyncio
 import json
 import logging
+import math
+import tempfile
 import os
 import re
 import sqlite3
 import threading
 import time
 import uuid as uuid_lib
+from datetime import datetime, timezone
 from html import escape
 from typing import Any
 
@@ -131,6 +134,15 @@ GIFT_MAX_FAILS = 5
 # اگه ۰ باشه، دکمه‌ی کارت هدیه فقط برای مدیران دیده میشه؛ اگه ۱ باشه برای همه
 GIFT_CARD_PUBLIC = (os.getenv("GIFT_CARD_PUBLIC", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
 GIFT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+# ---- هشدار مصرف و انقضا، پشتیبان‌گیری، حالت تعمیر ----
+USAGE_WARN_PERCENT = max(1, min(100, _env_int("USAGE_WARN_PERCENT", 80)))
+EXPIRY_WARN_DAYS = max(0, _env_int("EXPIRY_WARN_DAYS", 2))
+CHECK_INTERVAL_SEC = max(60, _env_int("CHECK_INTERVAL_SEC", 3600))
+BACKUP_INTERVAL_SEC = max(3600, _env_int("BACKUP_INTERVAL_SEC", 86400))
+ANNOUNCE_CHAT = (os.getenv("ANNOUNCE_CHAT", "") or REQUIRED_CHANNEL or "").strip()
+MAINTENANCE_DEFAULT_MIN = max(1, _env_int("MAINTENANCE_DEFAULT_MIN", 10))
+INACTIVE_DAYS = max(1, _env_int("INACTIVE_DAYS", 3))
 
 
 def _env_json_dict(name: str) -> dict[str, Any]:
@@ -1273,6 +1285,565 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
     return True, uid, link, info
 
 
+# ------------------------------------------------------------------
+# تنظیمات داخلی، جدول‌های کمکی
+# ------------------------------------------------------------------
+def _init_feature_tables() -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS notify_state (
+                    service_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    PRIMARY KEY (service_id, kind)
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_setting(key: str, default: str = "") -> str:
+    try:
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+                return str(row["value"]) if row else default
+            finally:
+                conn.close()
+    except sqlite3.Error:
+        return default
+
+
+def set_setting(key: str, value: str) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _notify_has(service_id: int, kind: str) -> bool:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM notify_state WHERE service_id = ? AND kind = ?", (service_id, kind)
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+
+def _notify_set(service_id: int, kind: str, on: bool) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if on:
+                conn.execute(
+                    "INSERT OR IGNORE INTO notify_state (service_id, kind) VALUES (?, ?)", (service_id, kind)
+                )
+            else:
+                conn.execute("DELETE FROM notify_state WHERE service_id = ? AND kind = ?", (service_id, kind))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _all_services() -> list[dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT id, user_id, panel_uid, service_name FROM services").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------
+# خواندن مصرف و انقضا از پنل
+# ------------------------------------------------------------------
+_VOL_KEYS = ("volume_gb", "total_gb", "data_limit_gb", "limit_gb", "volume", "total", "data_limit", "traffic_limit")
+_USED_KEYS = ("used_gb", "usage_gb", "traffic_used_gb", "used", "usage", "used_traffic", "traffic_used")
+_EXPIRY_KEYS = ("expiry", "expire", "expires_at", "expiry_at", "expire_at", "expiry_date", "expires")
+_DAYS_LEFT_KEYS = ("days_left", "remaining_days", "expiry_days_left")
+
+
+def _find_field(data: Any, keys: tuple[str, ...]) -> tuple[str, Any]:
+    if not isinstance(data, dict):
+        return "", None
+    lowered = {str(k).lower(): v for k, v in data.items()}
+    for key in keys:
+        if key in lowered and lowered[key] not in (None, ""):
+            return key, lowered[key]
+    for val in data.values():
+        if isinstance(val, dict):
+            found_key, found_val = _find_field(val, keys)
+            if found_key:
+                return found_key, found_val
+    return "", None
+
+
+def _as_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _amount_to_gb(key: str, val: float) -> float:
+    if key.endswith("_gb"):
+        return val
+    if val > 1e6:  # احتمالاً بر حسب بایت است
+        return val / (1024 ** 3)
+    return val
+
+
+def parse_usage(data: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    """مصرف، حجم و روزهای باقی‌مانده را از پاسخ پنل استخراج می‌کند (حدس‌زنی روی نام کلیدها)."""
+    now = time.time() if now is None else now
+    out: dict[str, Any] = {"total_gb": None, "used_gb": None, "percent": None, "days_left": None, "expired": False}
+
+    vk, vv = _find_field(data, _VOL_KEYS)
+    uk, uv = _find_field(data, _USED_KEYS)
+    total = _as_float(vv)
+    used = _as_float(uv)
+    if total is not None and total > 0:
+        total_gb = _amount_to_gb(vk, total)
+        out["total_gb"] = round(total_gb, 2)
+        if used is not None:
+            used_gb = _amount_to_gb(uk, used)
+            out["used_gb"] = round(used_gb, 2)
+            out["percent"] = min(100.0, used_gb / total_gb * 100.0)
+
+    dk, dv = _find_field(data, _DAYS_LEFT_KEYS)
+    days_left = _as_float(dv)
+    if days_left is not None and days_left <= 0:
+        days_left = None  # صفر یعنی بدون انقضا
+    if days_left is None:
+        _, ev = _find_field(data, _EXPIRY_KEYS)
+        ts = _as_float(ev)
+        if ts is not None:
+            if ts > 1e11:  # میلی‌ثانیه
+                ts /= 1000.0
+            if ts > 1e9:
+                days_left = (ts - now) / 86400.0
+        elif isinstance(ev, str) and ev.strip():
+            try:
+                dt = datetime.fromisoformat(ev.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                days_left = (dt.timestamp() - now) / 86400.0
+            except ValueError:
+                days_left = None
+    if days_left is not None:
+        out["days_left"] = round(days_left, 2)
+        out["expired"] = days_left <= 0
+    return out
+
+
+async def fetch_service_usage(panel_uid: str) -> dict[str, Any] | None:
+    if not panel_uid or not str(panel_uid).isdigit():
+        return None
+    try:
+        data = await _fetch_panel_client(str(panel_uid))
+    except Exception:  # noqa: BLE001
+        log.exception("usage fetch failed for %s", panel_uid)
+        return None
+    if not data:
+        return None
+    usage = parse_usage(data)
+    if usage["total_gb"] is None and usage["days_left"] is None and not usage["expired"]:
+        return None
+    return usage
+
+
+def _usage_line(usage: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if usage.get("used_gb") is not None and usage.get("total_gb") is not None:
+        parts.append(f"📊 مصرف: {usage['used_gb']:.2f} از {usage['total_gb']:.2f} گیگ")
+    elif usage.get("total_gb") is not None:
+        parts.append(f"📦 حجم: {usage['total_gb']:.2f} گیگ")
+    if usage.get("expired"):
+        parts.append("⛔️ منقضی شده")
+    elif usage.get("days_left") is not None:
+        parts.append(f"⏳ {max(0, math.ceil(usage['days_left']))} روز مانده")
+    return " | ".join(parts)
+
+
+# ------------------------------------------------------------------
+# هشدار مصرف ۸۰٪ و انقضا
+# ------------------------------------------------------------------
+def _alert_text(name: str, kind: str, usage: dict[str, Any]) -> str:
+    safe_name = _esc(name)
+    if kind == "usage":
+        return (
+            f"⚠️ <b>{safe_name}</b>\n"
+            f"بیش از {USAGE_WARN_PERCENT}٪ از حجم سرویس‌تون مصرف شده "
+            f"({usage['used_gb']:.2f} از {usage['total_gb']:.2f} گیگ).\n"
+            "برای جلوگیری از قطع شدن، سرویس‌تون رو تمدید کنید 👇"
+        )
+    if kind == "soon":
+        days = max(0, math.ceil(usage["days_left"] or 0))
+        return (
+            f"⏳ <b>{safe_name}</b>\n"
+            f"حدود {days} روز دیگه اعتبار سرویس‌تون تموم می‌شه.\n"
+            "برای ادامه‌ی اتصال، تمدید کنید 👇"
+        )
+    return (
+        f"❌ <b>{safe_name}</b>\n"
+        "سرویس شما منقضی شده است.\n"
+        "برای دوباره فعال شدن، سرویس جدید بخرید یا تمدید کنید 👇"
+    )
+
+
+def _alert_markup(bot_username: str) -> InlineKeyboardMarkup | None:
+    if not bot_username:
+        return None
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🛒 خرید سرویس", url=f"https://t.me/{bot_username}?start=buy")],
+        [InlineKeyboardButton("🔄 تمدید سرویس", url=f"https://t.me/{bot_username}?start=renew")],
+    ])
+
+
+async def _usage_check_once(bot: Any) -> int:
+    username = str(getattr(bot, "username", "") or "")
+    sent = 0
+    for svc in _all_services():
+        usage = await fetch_service_usage(str(svc["panel_uid"]))
+        await asyncio.sleep(0.3)
+        if usage is None:
+            continue
+        sid = int(svc["id"])
+
+        usage_hit = usage["percent"] is not None and usage["percent"] >= USAGE_WARN_PERCENT
+        if usage["expired"]:
+            expiry_kind = "expired"
+        elif usage["days_left"] is not None and usage["days_left"] <= EXPIRY_WARN_DAYS:
+            expiry_kind = "soon"
+        else:
+            expiry_kind = ""
+
+        # اگه وضعیت برگشته (مثلاً بعد از تمدید)، دفعه‌ی بعد دوباره هشدار داده می‌شه
+        if not usage_hit:
+            _notify_set(sid, "usage", False)
+        for k in ("soon", "expired"):
+            if k != expiry_kind:
+                _notify_set(sid, k, False)
+
+        to_send: list[str] = []
+        if usage_hit and not _notify_has(sid, "usage"):
+            to_send.append("usage")
+        if expiry_kind and not _notify_has(sid, expiry_kind):
+            to_send.append(expiry_kind)
+
+        for kind in to_send:
+            await _sticker_before(bot, int(svc["user_id"]))
+            try:
+                await bot.send_message(
+                    chat_id=int(svc["user_id"]),
+                    text=_alert_text(str(svc["service_name"]), kind, usage),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_alert_markup(username),
+                )
+                sent += 1
+            except TelegramError as exc:
+                log.warning("alert %s to %s failed: %s", kind, svc["user_id"], exc)
+            _notify_set(sid, kind, True)
+    return sent
+
+
+# ------------------------------------------------------------------
+# پشتیبان‌گیری دیتابیس
+# ------------------------------------------------------------------
+def _make_db_snapshot() -> str:
+    fd, path = tempfile.mkstemp(prefix="mahi_bot_", suffix=".db")
+    os.close(fd)
+    with _DB_LOCK:
+        src = _connect()
+        try:
+            dst = sqlite3.connect(path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+    return path
+
+
+async def _backup_once(bot: Any) -> int:
+    path = await asyncio.to_thread(_make_db_snapshot)
+    try:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M")
+        sent = 0
+        for admin_id in ADMIN_IDS:
+            try:
+                with open(path, "rb") as fh:
+                    await bot.send_document(
+                        chat_id=admin_id,
+                        document=fh,
+                        filename=f"mahi_bot_{stamp}.db",
+                        caption=f"🗂 پشتیبان دیتابیس ({stamp} UTC)",
+                    )
+                sent += 1
+            except TelegramError as exc:
+                log.warning("backup to admin %s failed: %s", admin_id, exc)
+        return sent
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        await msg.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    count = await _backup_once(context.bot)
+    await msg.reply_text(f"✅ پشتیبان برای {count} مدیر ارسال شد.")
+
+
+# ------------------------------------------------------------------
+# حالت تعمیر و اعلان‌ها
+# ------------------------------------------------------------------
+MAINT_USER_TEXT = "🔧 ربات در حال به‌روزرسانی است و تا حدود {m} دقیقه دیگه در دسترس قرار می‌گیرد. لطفاً کمی صبر کنید 🙏"
+MAINT_CHANNEL_TEXT = "🔧 ربات برای به‌روزرسانی موقتاً در دسترس نیست و تا حدود {m} دقیقه دیگه برمی‌گرده. لطفاً صبور باشید 🙏"
+MAINT_BACK_TEXT = "✅ به‌روزرسانی ربات تموم شد و دوباره در دسترس است. ممنون از صبوری‌تون 🙏"
+MAINT_RESTART_TEXT = "🔧 ربات در حال به‌روزرسانی است و به‌زودی دوباره برمی‌گرده."
+
+
+def maintenance_until() -> float:
+    try:
+        return float(get_setting("maintenance_until", "0") or 0)
+    except ValueError:
+        return 0.0
+
+
+def maintenance_active() -> bool:
+    return maintenance_until() > time.time()
+
+
+async def _announce(bot: Any, text: str) -> bool:
+    if not ANNOUNCE_CHAT:
+        return False
+    try:
+        await bot.send_message(chat_id=ANNOUNCE_CHAT, text=text)
+        return True
+    except (TelegramError, Exception) as exc:  # noqa: BLE001
+        log.warning("announce failed: %s", exc)
+        return False
+
+
+async def maintenance_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """در حالت تعمیر، کاربرهای عادی پیام می‌گیرن؛ مدیرها همچنان کار می‌کنن."""
+    if not maintenance_active():
+        return
+    user = update.effective_user
+    if not user or is_admin(user.id):
+        return
+    if update.callback_query:
+        try:
+            await update.callback_query.answer("ربات در حال به‌روزرسانی است.", show_alert=True)
+        except TelegramError:
+            pass
+    remain = max(1, int((maintenance_until() - time.time() + 59) // 60))
+    chat = update.effective_chat
+    if chat:
+        try:
+            await context.bot.send_message(chat_id=chat.id, text=MAINT_USER_TEXT.format(m=remain))
+        except TelegramError:
+            pass
+    raise ApplicationHandlerStop
+
+
+async def maintenance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not is_admin(user.id):
+        await msg.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    args = [a.translate(_DIGIT_MAP) for a in (context.args or [])]
+    mode = args[0].lower() if args else ""
+
+    if mode == "off":
+        set_setting("maintenance_until", "0")
+        ok = await _announce(context.bot, MAINT_BACK_TEXT)
+        await msg.reply_text("حالت تعمیر خاموش شد." + (" اعلان برگشت در کانال ارسال شد." if ok else " (کانال اعلان تنظیم نشده یا ربات دسترسی پست ندارد)"))
+        return
+
+    if mode == "on":
+        minutes = MAINTENANCE_DEFAULT_MIN
+        if len(args) > 1 and args[1].isdigit():
+            minutes = max(1, min(180, int(args[1])))
+        set_setting("maintenance_until", str(time.time() + minutes * 60))
+        ok = await _announce(context.bot, MAINT_CHANNEL_TEXT.format(m=minutes))
+        await msg.reply_text(
+            f"حالت تعمیر روشن شد ({minutes} دقیقه). "
+            + ("اعلان در کانال ارسال شد." if ok else "اعلان کانال ارسال نشد (ANNOUNCE_CHAT را بررسی کنید).")
+        )
+        return
+
+    await msg.reply_text(
+        "نمونه استفاده:\n/maintenance on 5  (روشن برای ۵ دقیقه)\n/maintenance off  (خاموش)"
+    )
+
+
+async def _post_init(app: Application) -> None:
+    if get_setting("pending_return_notice") == "1":
+        set_setting("pending_return_notice", "0")
+        set_setting("maintenance_until", "0")
+        await _announce(app.bot, MAINT_BACK_TEXT)
+    app.bot_data["bg_task"] = asyncio.create_task(_background_loop(app.bot))
+
+
+async def _post_shutdown(app: Application) -> None:
+    # اگه این ری‌استارت آپدیت باشه، بعد از بالا اومدن دوباره اعلان برگشت فرستاده می‌شه
+    set_setting("pending_return_notice", "1")
+    if not maintenance_active():
+        try:
+            await asyncio.wait_for(_announce(app.bot, MAINT_RESTART_TEXT), timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+    task = app.bot_data.get("bg_task")
+    if task:
+        task.cancel()
+
+
+async def _background_loop(bot: Any) -> None:
+    await asyncio.sleep(30)
+    last_backup = 0.0  # بعد از هر بالا آمدن یک پشتیبان می‌فرسته
+    while True:
+        try:
+            await _usage_check_once(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("usage check failed")
+        try:
+            await _inactive_check_once(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("inactive check failed")
+        try:
+            if time.time() - last_backup >= BACKUP_INTERVAL_SEC:
+                await _backup_once(bot)
+                last_backup = time.time()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("backup failed")
+        await asyncio.sleep(CHECK_INTERVAL_SEC)
+
+
+# ------------------------------------------------------------------
+# استیکر متحرک قبل از پیام‌های ربات (مدیر یک استیکر می‌فرسته تا ذخیره بشه)
+# ------------------------------------------------------------------
+async def _sticker_before(bot: Any, chat_id: int) -> None:
+    fid = get_setting("anim_sticker", "")
+    if not fid or not chat_id:
+        return
+    try:
+        await bot.send_sticker(chat_id=chat_id, sticker=fid)
+    except TelegramError as exc:
+        log.warning("sticker to %s failed: %s", chat_id, exc)
+
+
+async def sticker_capture(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg or not msg.sticker or not is_admin(user.id):
+        return
+    set_setting("anim_sticker", msg.sticker.file_id)
+    if msg.sticker.is_animated or msg.sticker.is_video:
+        note = "از این به بعد قبل از پیام‌های خودکار و خوش‌آمدگویی ارسال می‌شود."
+    else:
+        note = "⚠️ این استیکر ساده (غیرمتحرک) است. برای متحرک، استیکر انیمیشنی بفرستید."
+    await msg.reply_text(f"✅ استیکر ذخیره شد. {note}\nبرای حذف: /stickeroff")
+
+
+async def stickeroff_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg or not is_admin(user.id):
+        return
+    set_setting("anim_sticker", "")
+    await msg.reply_text("استیکر خودکار حذف شد.")
+
+
+# ------------------------------------------------------------------
+# یادآوری خرید به کاربرانی که چند روز خرید نکرده‌اند
+# ------------------------------------------------------------------
+INACTIVE_TEXT = (
+    "👋 سلام {name}!\n"
+    "چند روزه که سرویسی از ما نخریدی. اگه اتصال پایدار و سریع می‌خوای، "
+    "همین الان از دکمه‌ی زیر سرویس تازه بخر 👇\n"
+    "🎁 هم می‌تونی با دعوت دوستانت گیگ هدیه بگیری."
+)
+
+
+async def _inactive_check_once(bot: Any) -> int:
+    username = str(getattr(bot, "username", "") or "")
+    cutoff = int(time.time()) - INACTIVE_DAYS * 86400
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT u.user_id, u.name, u.created_at, "
+                "(SELECT MAX(o.created_at) FROM orders o WHERE o.user_id = u.user_id AND o.status = 'completed') AS last_buy "
+                "FROM users u"
+            ).fetchall()
+            rows = [dict(r) for r in rows]
+        finally:
+            conn.close()
+    sent = 0
+    for r in rows:
+        last_ts = int(r["last_buy"] or r["created_at"] or 0)
+        if last_ts <= 0 or last_ts > cutoff:
+            continue
+        key = f"inactive_sent:{r['user_id']}"
+        if get_setting(key, "") == str(last_ts):
+            continue  # برای این دوره‌ی بی‌خریدی قبلاً پیام داده شده
+        await _sticker_before(bot, int(r["user_id"]))
+        try:
+            await bot.send_message(
+                chat_id=int(r["user_id"]),
+                text=INACTIVE_TEXT.format(name=_esc(r["name"] or "دوست عزیز")),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_alert_markup(username),
+            )
+            sent += 1
+        except TelegramError as exc:
+            log.warning("inactive reminder to %s failed: %s", r["user_id"], exc)
+        set_setting(key, str(last_ts))
+        await asyncio.sleep(0.05)
+    return sent
+
+
 _FULFILLING: set[int] = set()
 _WALLET_PAYING: set[int] = set()
 
@@ -1632,6 +2203,9 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     for idx, s in enumerate(services[:10], start=1):
         lines.append(f"{idx}. <b>{_esc(s['service_name'])}</b>")
         lines.append(f"   شناسه: <code>{_esc(s['panel_uid'])}</code>")
+        usage = await fetch_service_usage(str(s["panel_uid"]))
+        if usage:
+            lines.append(f"   {_esc(_usage_line(usage))}")
         if s.get("config_link"):
             lines.append(f"   لینک: <code>{_esc(s['config_link'])}</code>")
     if update.message:
@@ -2042,6 +2616,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _reset_user_flow(context)
     ensure_user(user.id, user.username or "", _user_display_name(user))
     payload = (context.args[0] if context.args else "") or ""
+    if payload == "renew":
+        await show_renew_menu(update, context)
+        return
+    if payload == "buy":
+        await show_plans_menu(update, context)
+        return
     if payload.startswith("gift_"):
         code = payload[5:].strip().upper()
         ok, amount, err = redeem_gift_code(code, user.id)
@@ -2052,6 +2632,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             text = f"❌ {err}"
         await update.message.reply_text(text, reply_markup=main_reply_keyboard(update))
         return
+    await _sticker_before(context.bot, update.effective_chat.id if update.effective_chat else 0)
     await update.message.reply_text(
         f"سلام {_esc(_user_display_name(user))} 👋\nبه ربات فروش و مدیریت سرویس خوش آمدید.",
         reply_markup=main_reply_keyboard(update),
@@ -2725,9 +3306,18 @@ def main() -> None:
 
     init_db()
     _migrate_db()
-    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
+    _init_feature_tables()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
+        .build()
+    )
 
-    # قفل عضویت کانال: اولین هندلر تا هیچ آپدیتی بدون بررسی به منو نرسد
+    # حالت تعمیر (قبل از قفل کانال)، سپس قفل عضویت کانال
+    app.add_handler(TypeHandler(Update, maintenance_gate), group=-2)
     app.add_handler(TypeHandler(Update, channel_gate), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -2738,6 +3328,10 @@ def main() -> None:
     app.add_handler(CommandHandler("giftcreate", gift_create_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("usersub", user_sub_cmd))
+    app.add_handler(CommandHandler("maintenance", maintenance_cmd))
+    app.add_handler(CommandHandler("backup", backup_cmd))
+    app.add_handler(CommandHandler("stickeroff", stickeroff_cmd))
+    app.add_handler(MessageHandler(filters.Sticker.ALL, sticker_capture))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
