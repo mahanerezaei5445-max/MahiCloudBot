@@ -446,8 +446,8 @@ def redeem_gift_code(code: str, user_id: int) -> tuple[bool, int, str]:
                 conn.rollback()
                 exists = conn.execute("SELECT used_by FROM gift_codes WHERE code = ?", (code,)).fetchone()
                 if exists is None:
-                    return False, 0, "این کد معتبر نیست."
-                return False, 0, "این کد قبلاً استفاده شده است."
+                    return False, 0, "این کارت هدیه معتبر نیست."
+                return False, 0, "این کارت هدیه قبلاً استفاده شده است."
             row = conn.execute("SELECT amount FROM gift_codes WHERE code = ?", (code,)).fetchone()
             amount = int(row["amount"])
             conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
@@ -1985,6 +1985,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     _reset_user_flow(context)
     ensure_user(user.id, user.username or "", _user_display_name(user))
+    payload = (context.args[0] if context.args else "") or ""
+    if payload.startswith("gift_"):
+        code = payload[5:].strip().upper()
+        ok, amount, err = redeem_gift_code(code, user.id)
+        if ok:
+            bal = get_wallet_balance(user.id)
+            text = f"✅ کارت هدیه فعال شد و {amount:,} تومان به کیف پولتون اضافه شد.\n💰 موجودی فعلی: {bal:,} تومان"
+        else:
+            text = f"❌ {err}"
+        await update.message.reply_text(text, reply_markup=main_reply_keyboard(update))
+        return
     await update.message.reply_text(
         f"سلام {_esc(_user_display_name(user))} 👋\nبه ربات فروش و مدیریت سرویس خوش آمدید.",
         reply_markup=main_reply_keyboard(update),
@@ -2025,17 +2036,27 @@ async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not is_admin(user.id):
         await msg.reply_text("این دستور مخصوص مدیران ربات است.")
         return
-    args = context.args or []
-    usage = "استفاده: /giftcreate مبلغ_به_تومان [تعداد]\nمثال: /giftcreate 500000 10"
+    args = [str(a) for a in (context.args or [])]
+    usage = (
+        "استفاده: /giftcreate مبلغ_به_تومان [تعداد] [post]\n"
+        "مثال: /giftcreate 500000 10\n"
+        "با post کارت‌ها توی کانال با دکمه‌ی فعال‌سازی هم گذاشته میشن (حداکثر ۱۰ تا)."
+    )
+    modes = {"post", "channel", "کانال"}
+    post = any(a.lower() in modes for a in args[1:])
+    rest = [a for a in args[1:] if a.lower() not in modes]
     if not args:
         await msg.reply_text(usage)
         return
-    amount = _to_pos_int(str(args[0]).translate(_DIGIT_MAP).replace(",", ""))
+    amount = _to_pos_int(args[0].translate(_DIGIT_MAP).replace(",", ""))
     count = 1
-    if len(args) >= 2:
-        count = _to_pos_int(str(args[1]).translate(_DIGIT_MAP)) or 0
-    if not amount or not (1 <= count <= 50):
+    if rest:
+        count = _to_pos_int(rest[0].translate(_DIGIT_MAP)) or 0
+    if not amount or not (1 <= count <= 50) or (post and count > 10):
         await msg.reply_text(usage)
+        return
+    if post and not REQUIRED_CHANNEL:
+        await msg.reply_text("کانال تنظیم نشده؛ متغیر REQUIRED_CHANNEL را پر کنید.")
         return
     codes = create_gift_codes(amount, count, user.id)
     if not codes:
@@ -2044,6 +2065,35 @@ async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     lines = [f"🎁 {len(codes)} کارت هدیه‌ی {amount:,} تومانی ساخته شد:"]
     lines += [f"<code>{c}</code>" for c in codes]
     await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    if post:
+        bot_username = (context.bot.username or "").strip()
+        posted = 0
+        for code in codes:
+            text = (
+                "🎁 <b>کارت هدیه‌ای با مشخصات زیر برای شما آماده شده است:</b>\n\n"
+                f"💰 هدیه موجودی: <b>{amount:,} تومان</b>\n\n"
+                "برای فعال‌سازی روی دکمه‌ی زیر بزنید.\n\n"
+                f"کد: <code>{_esc(code)}</code>"
+            )
+            markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("✨ فعال‌سازی کارت هدیه", url=f"https://t.me/{bot_username}?start=gift_{code}")]]
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=REQUIRED_CHANNEL, text=text, parse_mode=ParseMode.HTML, reply_markup=markup
+                )
+                posted += 1
+            except TelegramError as exc:
+                log.error("Could not post gift card to channel: %s", exc)
+                break
+        if posted == len(codes):
+            await msg.reply_text(f"📣 {posted} کارت توی کانال گذاشته شد.")
+        else:
+            await msg.reply_text(
+                f"⚠️ فقط {posted} از {len(codes)} کارت توی کانال گذاشته شد. "
+                "مطمئن شو ربات توی کانال ادمین با حق ارسال پیام است."
+            )
 
 
 async def panel_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
