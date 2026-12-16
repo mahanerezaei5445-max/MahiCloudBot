@@ -128,6 +128,8 @@ REF_CLAIM_CALLBACK = "ref_claim"
 REF_BUTTON_TEXT = "🎁 دعوت دوستان"
 GIFT_CARD_BUTTON = "🎁 کارت هدیه"
 GIFT_MAX_FAILS = 5
+# اگه ۰ باشه، دکمه‌ی کارت هدیه فقط برای مدیران دیده میشه؛ اگه ۱ باشه برای همه
+GIFT_CARD_PUBLIC = (os.getenv("GIFT_CARD_PUBLIC", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
 GIFT_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -1410,16 +1412,25 @@ async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     raise ApplicationHandlerStop
 
 
-def main_reply_keyboard() -> ReplyKeyboardMarkup:
+def _gift_visible(user_id: int) -> bool:
+    return GIFT_CARD_PUBLIC or is_admin(user_id)
+
+
+def main_reply_keyboard(update: Any = None) -> ReplyKeyboardMarkup:
+    user = getattr(update, "effective_user", None) if update is not None else None
+    user_id = int(user.id) if user else 0
     rows = [
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
+    row = []
     if REF_ENABLED:
-        rows.append([KeyboardButton(REF_BUTTON_TEXT), KeyboardButton(GIFT_CARD_BUTTON)])
-    else:
-        rows.append([KeyboardButton(GIFT_CARD_BUTTON)])
+        row.append(KeyboardButton(REF_BUTTON_TEXT))
+    if _gift_visible(user_id):
+        row.append(KeyboardButton(GIFT_CARD_BUTTON))
+    if row:
+        rows.append(row)
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -1892,26 +1903,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     text = msg.text.strip()
     state = context.user_data.get("state", "")
 
-    if state == "waiting_gift_code":
+    if state == "waiting_gift_code" and _gift_visible(user.id):
         context.user_data["state"] = ""
         code = text.translate(_DIGIT_MAP).replace(" ", "").upper()
         fails = int(context.user_data.get("gift_fails") or 0)
         if fails >= GIFT_MAX_FAILS:
-            await msg.reply_text("تعداد تلاش‌های ناموفق زیاد بود. بعداً دوباره امتحان کنید.", reply_markup=main_reply_keyboard())
+            await msg.reply_text("تعداد تلاش‌های ناموفق زیاد بود. بعداً دوباره امتحان کنید.", reply_markup=main_reply_keyboard(update))
             return
         ok, amount, err = redeem_gift_code(code, user.id)
         if not ok:
             context.user_data["gift_fails"] = fails + 1
-            await msg.reply_text(f"❌ {err}", reply_markup=main_reply_keyboard())
+            await msg.reply_text(f"❌ {err}", reply_markup=main_reply_keyboard(update))
             return
         bal = get_wallet_balance(user.id)
         await msg.reply_text(
             f"✅ کارت هدیه فعال شد و {amount:,} تومان به کیف پولتون اضافه شد.\n💰 موجودی فعلی: {bal:,} تومان",
-            reply_markup=main_reply_keyboard(),
+            reply_markup=main_reply_keyboard(update),
         )
         return
 
-    if text == GIFT_CARD_BUTTON:
+    if text == GIFT_CARD_BUTTON and _gift_visible(user.id):
         _reset_user_flow(context)
         context.user_data["state"] = "waiting_gift_code"
         await msg.reply_text("🎁 کد کارت هدیه را بفرستید. برای لغو /cancel بزنید.")
@@ -1965,7 +1976,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     _reset_user_flow(context)
-    await msg.reply_text("لطفاً یکی از گزینه‌های منو را انتخاب کنید.", reply_markup=main_reply_keyboard())
+    await msg.reply_text("لطفاً یکی از گزینه‌های منو را انتخاب کنید.", reply_markup=main_reply_keyboard(update))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1976,7 +1987,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ensure_user(user.id, user.username or "", _user_display_name(user))
     await update.message.reply_text(
         f"سلام {_esc(_user_display_name(user))} 👋\nبه ربات فروش و مدیریت سرویس خوش آمدید.",
-        reply_markup=main_reply_keyboard(),
+        reply_markup=main_reply_keyboard(update),
         parse_mode=ParseMode.HTML,
     )
 
@@ -2003,7 +2014,7 @@ async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _reset_user_flow(context)
     if update.message:
-        await update.message.reply_text("عملیات جاری لغو شد.", reply_markup=main_reply_keyboard())
+        await update.message.reply_text("عملیات جاری لغو شد.", reply_markup=main_reply_keyboard(update))
 
 
 async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2131,7 +2142,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await context.bot.send_message(
                 chat_id=q.message.chat_id,
                 text="✅ عضویت شما تأیید شد. حالا می‌توانید از ربات استفاده کنید.",
-                reply_markup=main_reply_keyboard(),
+                reply_markup=main_reply_keyboard(update),
             )
         else:
             await context.bot.send_message(
