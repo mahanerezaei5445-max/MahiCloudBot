@@ -1916,6 +1916,7 @@ JOIN_PROMPT_TEXT = (
     "🔒 برای استفاده از ربات ابتدا باید در کانال ما عضو شوید.\n"
     "بعد از عضویت، دکمه «✅ عضو شدم» را بزنید."
 )
+MEMBERSHIP_ERROR_TEXT = "⚠️ بررسی عضویت شما موقتاً انجام نشد. چند دقیقه بعد دوباره امتحان کنید."
 NOT_YET_MEMBER_TEXT = (
     "هنوز عضو کانال نشده‌اید. ابتدا عضو شوید و سپس دوباره دکمه «✅ عضو شدم» را بزنید."
 )
@@ -1938,18 +1939,45 @@ def _join_prompt_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def is_channel_member(bot: Any, user_id: int) -> bool:
+_MEMBERSHIP_ERR_ALERT_AT: dict[str, float] = {}
+
+
+async def membership_state(bot: Any, user_id: int) -> str:
+    """'member' | 'not_member' | 'error' (خطای بررسی، نه عدم عضویت)."""
     if not REQUIRED_CHANNEL or is_admin(user_id):
-        return True
+        return "member"
     try:
         member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=user_id)
     except TelegramError as exc:
-        # اگر ربات ادمین کانال نباشد یا کانال اشتباه باشد، کاربران قفل می‌مانند و خطا در لاگ ثبت می‌شود
         log.error("Channel membership check failed (channel=%s, user=%s): %s", REQUIRED_CHANNEL, user_id, exc)
-        return False
+        await _alert_admins_membership_error(bot, str(exc))
+        return "error"
     if member.status == "restricted":
-        return bool(getattr(member, "is_member", False))
-    return member.status in _MEMBER_STATUSES
+        return "member" if getattr(member, "is_member", False) else "not_member"
+    return "member" if member.status in _MEMBER_STATUSES else "not_member"
+
+
+async def _alert_admins_membership_error(bot: Any, err: str) -> None:
+    """به ادمین‌ها خبر بده که بررسی عضویت خراب است (حداکثر هر ۱۰ دقیقه یک بار)."""
+    now = time.time()
+    if now - _MEMBERSHIP_ERR_ALERT_AT.get(err, 0) < 600:
+        return
+    _MEMBERSHIP_ERR_ALERT_AT[err] = now
+    text = (
+        "⚠️ بررسی عضویت کانال ناموفق بود.\n"
+        f"کانال تنظیم‌شده: {REQUIRED_CHANNEL}\n"
+        f"خطا: {err}\n"
+        "ربات را ادمین کانال کنید و مقدار REQUIRED_CHANNEL را بررسی کنید."
+    )
+    for adm in ADMIN_IDS:
+        try:
+            await bot.send_message(chat_id=adm, text=text)
+        except TelegramError:
+            pass
+
+
+async def is_channel_member(bot: Any, user_id: int) -> bool:
+    return await membership_state(bot, user_id) == "member"
 
 
 async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1964,7 +1992,8 @@ async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user = update.effective_user
     if not user:
         return
-    if await is_channel_member(context.bot, user.id):
+    state = await membership_state(context.bot, user.id)
+    if state == "member":
         await _maybe_credit_referral(update, context, user.id)
         return
 
@@ -1981,11 +2010,14 @@ async def channel_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat = update.effective_chat
     if chat:
         try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=JOIN_PROMPT_TEXT,
-                reply_markup=_join_prompt_markup(),
-            )
+            if state == "error":
+                await context.bot.send_message(chat_id=chat.id, text=MEMBERSHIP_ERROR_TEXT)
+            else:
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=JOIN_PROMPT_TEXT,
+                    reply_markup=_join_prompt_markup(),
+                )
         except TelegramError as exc:
             log.warning("Could not send join prompt to %s: %s", user.id, exc)
     raise ApplicationHandlerStop
@@ -3034,7 +3066,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CHECK_JOIN_CALLBACK:
-        if await is_channel_member(context.bot, user_id):
+        state = await membership_state(context.bot, user_id)
+        if state == "error":
+            await context.bot.send_message(chat_id=q.message.chat_id, text=MEMBERSHIP_ERROR_TEXT)
+            return
+        if state == "member":
             await context.bot.send_message(
                 chat_id=q.message.chat_id,
                 text="✅ عضویت شما تأیید شد. حالا می‌توانید از ربات استفاده کنید.",
