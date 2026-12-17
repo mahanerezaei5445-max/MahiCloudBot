@@ -2339,19 +2339,17 @@ def main_reply_keyboard(update: Any = None) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
+        [KeyboardButton(ACCOUNT_BUTTON), KeyboardButton(TUTORIAL_BUTTON)],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
-    rows.append([KeyboardButton(TIER_BUTTON), KeyboardButton(DISCOUNT_BUTTON)])
-    rows.append([KeyboardButton(ACCOUNT_BUTTON), KeyboardButton(TUTORIAL_BUTTON)])
-    row = [KeyboardButton(FREE_TEST_BUTTON)]
-    if is_admin(user_id):
-        row.append(KeyboardButton(ADMIN_PANEL_BUTTON))
+    last = [KeyboardButton(FREE_TEST_BUTTON)]
     if REF_ENABLED:
-        row.append(KeyboardButton(REF_BUTTON_TEXT))
+        last.append(KeyboardButton(REF_BUTTON_TEXT))
     if _gift_visible(user_id):
-        row.append(KeyboardButton(GIFT_CARD_BUTTON))
-    if row:
-        rows.append(row)
+        last.append(KeyboardButton(GIFT_CARD_BUTTON))
+    rows.append(last)
+    if is_admin(user_id):
+        rows.append([KeyboardButton(ADMIN_PANEL_BUTTON)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -2749,9 +2747,8 @@ async def show_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         lines.append(f"🏅 سطح: <b>{_esc(tier['name'])}</b> ({tier['pct']}٪ تخفیف)")
     else:
         lines.append("🏅 سطح: هنوز سطحی ندارید")
-    await update.message.reply_text(
-        "\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(update)
-    )
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🏷 کد تخفیف دارم", callback_data="acc:discount")]])
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 async def show_tutorial_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3324,17 +3321,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
-    if text == DISCOUNT_BUTTON:
-        _reset_user_flow(context)
-        context.user_data["state"] = "waiting_discount_code"
-        await msg.reply_text("🏷 کد تخفیفتون رو بفرستید. برای لغو /cancel بزنید.")
-        return
-
-    if text == TIER_BUTTON:
-        _reset_user_flow(context)
-        await show_tier_info(update, context)
-        return
-
     if text == ACCOUNT_BUTTON:
         _reset_user_flow(context)
         await show_account(update, context)
@@ -3884,6 +3870,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         target_uid = str(context.user_data.get("gb_target_uid") or "")
         svc = str(context.user_data.get("gb_svc") or "vpn")
         await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid, svc=svc)
+        return
+
+    if data == "acc:discount":
+        _reset_user_flow(context)
+        context.user_data["state"] = "waiting_discount_code"
+        await context.bot.send_message(
+            chat_id=q.message.chat_id,
+            text="🏷 کد تخفیفتون رو بفرستید. برای لغو /cancel بزنید.",
+        )
         return
 
     if data.startswith(QUIZ_CALLBACK_PREFIX):
