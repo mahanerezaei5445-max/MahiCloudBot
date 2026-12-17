@@ -153,6 +153,59 @@ MAINTENANCE_DEFAULT_MIN = max(1, _env_int("MAINTENANCE_DEFAULT_MIN", 10))
 AUTO_ANNOUNCE = (os.getenv("AUTO_ANNOUNCE", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
 INACTIVE_DAYS = max(1, _env_int("INACTIVE_DAYS", 3))
 
+# ---- سطح خریدار و تخفیف ----
+# هر سطح: [نام، حداقل مجموع خرید موفق (تومان)، درصد تخفیف]. می‌شه با متغیر DISCOUNT_TIERS (JSON) عوض کرد.
+def _load_tiers() -> list[tuple[str, int, int]]:
+    data: Any = [["برنز", 300000, 3], ["نقره‌ای", 1000000, 5], ["طلایی", 3000000, 10]]
+    raw = os.getenv("DISCOUNT_TIERS", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                data = parsed
+        except (ValueError, TypeError):
+            log.warning("DISCOUNT_TIERS is not valid JSON; using defaults")
+    tiers: list[tuple[str, int, int]] = []
+    for item in data:
+        try:
+            name, threshold, pct = str(item[0]), int(item[1]), int(item[2])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if threshold >= 0 and 0 < pct <= 90:
+            tiers.append((name, threshold, pct))
+    return sorted(tiers, key=lambda t: t[1])
+
+
+DISCOUNT_TIERS = _load_tiers()
+DISCOUNT_BUTTON = "🏷 کد تخفیف"
+TIER_BUTTON = "🏅 سطح و تخفیف من"
+QUIZ_CALLBACK_PREFIX = "quiz:"
+ACCOUNT_BUTTON = "👤 حساب کاربری"
+TUTORIAL_BUTTON = "📚 آموزش و اپلیکیشن‌ها"
+# لینک دانلود اپلیکیشن‌ها: JSON مثل [["V2rayNG","https://..."],["V2Box","https://..."]]
+def _load_app_links() -> list[tuple[str, str]]:
+    raw = os.getenv("APP_LINKS", "").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        log.warning("APP_LINKS is not valid JSON; ignored")
+        return []
+    out: list[tuple[str, str]] = []
+    for item in data if isinstance(data, list) else []:
+        try:
+            label, url = str(item[0]).strip(), str(item[1]).strip()
+        except (IndexError, TypeError):
+            continue
+        if label and url.startswith("https://"):
+            out.append((label, url))
+    return out
+
+
+APP_LINKS = _load_app_links()
+TUTORIAL_URL = (os.getenv("TUTORIAL_URL", "") or "").strip()
+
 
 def _env_json_dict(name: str) -> dict[str, Any]:
     raw = os.getenv(name, "").strip()
@@ -1324,6 +1377,24 @@ def _init_feature_tables() -> None:
                     user_id INTEGER PRIMARY KEY,
                     created_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS discount_codes (
+                    code TEXT PRIMARY KEY,
+                    percent INTEGER NOT NULL,
+                    max_uses INTEGER NOT NULL DEFAULT 0,
+                    used_count INTEGER NOT NULL DEFAULT 0,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS discount_uses (
+                    user_id INTEGER NOT NULL,
+                    code TEXT NOT NULL,
+                    order_id INTEGER,
+                    PRIMARY KEY (user_id, code)
+                );
+                CREATE TABLE IF NOT EXISTS user_pending_code (
+                    user_id INTEGER PRIMARY KEY,
+                    code TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS notify_state (
                     service_id INTEGER NOT NULL,
                     kind TEXT NOT NULL,
@@ -2270,6 +2341,8 @@ def main_reply_keyboard(update: Any = None) -> ReplyKeyboardMarkup:
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
+    rows.append([KeyboardButton(TIER_BUTTON), KeyboardButton(DISCOUNT_BUTTON)])
+    rows.append([KeyboardButton(ACCOUNT_BUTTON), KeyboardButton(TUTORIAL_BUTTON)])
     row = [KeyboardButton(FREE_TEST_BUTTON)]
     if is_admin(user_id):
         row.append(KeyboardButton(ADMIN_PANEL_BUTTON))
@@ -2340,6 +2413,375 @@ def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "
     )
 
 
+# ---------------------------- سطح و تخفیف ----------------------------
+def user_total_spent(user_id: int) -> int:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM orders WHERE user_id = ? AND status = 'completed'",
+                (user_id,),
+            ).fetchone()
+            return int(row["total"] or 0)
+        finally:
+            conn.close()
+
+
+def user_tier_info(user_id: int) -> dict[str, Any]:
+    total = user_total_spent(user_id)
+    current: tuple[str, int, int] | None = None
+    nxt: tuple[str, int, int] | None = None
+    for t in DISCOUNT_TIERS:
+        if total >= t[1]:
+            current = t
+        elif nxt is None:
+            nxt = t
+    return {
+        "total": total,
+        "name": current[0] if current else "",
+        "pct": current[2] if current else 0,
+        "next_name": nxt[0] if nxt else "",
+        "next_at": nxt[1] if nxt else 0,
+        "next_pct": nxt[2] if nxt else 0,
+    }
+
+
+def _normalize_code(raw: str) -> str:
+    return (raw or "").translate(_DIGIT_MAP).strip().upper().replace(" ", "")
+
+
+def get_discount_code(code: str) -> dict[str, Any] | None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            return _row(conn.execute("SELECT * FROM discount_codes WHERE code = ?", (code,)).fetchone())
+        finally:
+            conn.close()
+
+
+def code_problem(user_id: int, code: str) -> str:
+    # رشته‌ی خالی یعنی کد برای این کاربر همین الان قابل استفاده است
+    info = get_discount_code(code)
+    if not info or not int(info.get("active") or 0):
+        return "❌ کد تخفیف معتبر نیست."
+    max_uses = int(info.get("max_uses") or 0)
+    if max_uses and int(info.get("used_count") or 0) >= max_uses:
+        return "❌ ظرفیت استفاده از این کد تمام شده است."
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            used = conn.execute(
+                "SELECT 1 FROM discount_uses WHERE user_id = ? AND code = ?", (user_id, code)
+            ).fetchone()
+        finally:
+            conn.close()
+    if used:
+        return "❌ شما قبلاً از این کد استفاده کرده‌اید."
+    return ""
+
+
+def get_pending_code(user_id: int) -> str:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT code FROM user_pending_code WHERE user_id = ?", (user_id,)).fetchone()
+            return str(row["code"]) if row else ""
+        finally:
+            conn.close()
+
+
+def set_pending_code(user_id: int, code: str) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute("INSERT OR REPLACE INTO user_pending_code (user_id, code) VALUES (?, ?)", (user_id, code))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def clear_pending_code(user_id: int) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute("DELETE FROM user_pending_code WHERE user_id = ?", (user_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def consume_discount_code(user_id: int, code: str, order_id: int) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO discount_uses (user_id, code, order_id) VALUES (?, ?, ?)",
+                (user_id, code, order_id),
+            )
+            conn.execute("UPDATE discount_codes SET used_count = used_count + 1 WHERE code = ?", (code,))
+            conn.execute("DELETE FROM user_pending_code WHERE user_id = ?", (user_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def price_with_discount(user_id: int, base: int) -> dict[str, Any]:
+    # بین تخفیف سطح و کد تخفیف، هر کدام درصدش بیشتر باشه اعمال میشه (تخفیف‌ها جمع نمی‌شن)
+    tier = user_tier_info(user_id)
+    tier_pct = int(tier["pct"])
+    code = get_pending_code(user_id)
+    dropped = ""
+    code_pct = 0
+    if code:
+        problem = code_problem(user_id, code)
+        if problem:
+            clear_pending_code(user_id)
+            dropped = f"کد تخفیف {code} دیگر معتبر نیست و حذف شد."
+            code = ""
+        else:
+            row = get_discount_code(code)
+            code_pct = int(row["percent"]) if row else 0
+    use_code = bool(code) and code_pct > tier_pct
+    if code and not use_code and not dropped:
+        dropped = f"کد تخفیف شما از تخفیف سطح {tier['name']} کمتر است، پس تخفیف سطح اعمال شد."
+    pct = code_pct if use_code else tier_pct
+    final = base - (base * pct) // 100
+    if use_code:
+        source = "code"
+    elif tier_pct:
+        source = "tier"
+    else:
+        source = ""
+    return {
+        "base": base,
+        "final": final,
+        "pct": pct,
+        "source": source,
+        "tier_name": tier["name"],
+        "code": code if use_code else "",
+        "dropped": dropped,
+    }
+
+
+async def show_tier_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    info = user_tier_info(user.id)
+    lines = ["🏅 <b>سطح و تخفیف شما</b>", ""]
+    lines.append(f"💰 مجموع خریدهای موفق: <b>{info['total']:,} تومان</b>")
+    if info["name"]:
+        lines.append(f"🏅 سطح فعلی: <b>{_esc(info['name'])}</b> (تخفیف {info['pct']}٪ روی هر سفارش)")
+    else:
+        lines.append("🏅 سطح فعلی: هنوز سطحی ندارید")
+    if info["next_name"]:
+        remain = max(0, info["next_at"] - info["total"])
+        lines.append(
+            f"⬆️ سطح بعدی: <b>{_esc(info['next_name'])}</b> ({info['next_pct']}٪)، "
+            f"{remain:,} تومان دیگه خرید کنید."
+        )
+    else:
+        lines.append("🎉 شما بالاترین سطح را دارید.")
+    lines.append("")
+    lines.append("<b>سطح‌ها:</b>")
+    for name, threshold, pct in DISCOUNT_TIERS:
+        lines.append(f"• {_esc(name)}: از {threshold:,} تومان خرید به بالا، {pct}٪ تخفیف")
+    await update.message.reply_text(
+        "\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(update)
+    )
+
+
+# ---------------------------- کوییز انتخاب پلن ----------------------------
+QUIZ_USAGE: dict[str, tuple[str, int]] = {
+    "l": ("🌐 پیام‌رسان و مرور سبک", 10),
+    "v": ("📺 یوتیوب و تماشای ویدیو", 40),
+    "h": ("🎮 بازی، دانلود و مصرف سنگین", 120),
+}
+QUIZ_DEVICES: dict[str, tuple[str, float]] = {
+    "1": ("۱ دستگاه", 1.0),
+    "2": ("۲ تا ۳ دستگاه", 1.5),
+    "4": ("۴ دستگاه یا بیشتر", 2.0),
+}
+
+
+def _pick_plan_for_gb(target_gb: float) -> dict[str, Any] | None:
+    plans = list_active_plans()
+    if not plans:
+        return None
+    fit = [p for p in plans if _to_non_neg_int(p.get("gb"), 0) >= target_gb]
+    if fit:
+        return min(fit, key=lambda p: (_to_non_neg_int(p.get("gb"), 0), _to_non_neg_int(p.get("price"), 0)))
+    return max(plans, key=lambda p: _to_non_neg_int(p.get("gb"), 0))
+
+
+async def quiz_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
+    q = update.callback_query
+    parts = data.split(":")
+    if len(parts) >= 2 and parts[1] == "start":
+        rows = [[InlineKeyboardButton(label, callback_data=f"quiz:u:{key}")] for key, (label, _) in QUIZ_USAGE.items()]
+        rows.append(_home_row())
+        await q.message.reply_text(
+            "۱ از ۲: بیشتر از اینترنت برای چی استفاده می‌کنی؟",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+    if len(parts) == 3 and parts[1] == "u" and parts[2] in QUIZ_USAGE:
+        rows = [
+            [InlineKeyboardButton(label, callback_data=f"quiz:r:{parts[2]}:{key}")]
+            for key, (label, _) in QUIZ_DEVICES.items()
+        ]
+        rows.append(_home_row())
+        await q.message.reply_text(
+            "۲ از ۲: چند دستگاه قراره وصل بشه؟",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return
+    if len(parts) == 4 and parts[1] == "r" and parts[2] in QUIZ_USAGE and parts[3] in QUIZ_DEVICES:
+        target = QUIZ_USAGE[parts[2]][1] * QUIZ_DEVICES[parts[3]][1]
+        plan = _pick_plan_for_gb(target)
+        if not plan:
+            await q.message.reply_text("فعلاً پلنی برای پیشنهاد نداریم. از «🛒 خرید سرویس» استفاده کنید.")
+            return
+        plan_id = _to_non_neg_int(plan.get("id"), 0)
+        text = (
+            "🤖 با توجه به جواب‌هات، این پلن رو پیشنهاد می‌کنم:\n\n"
+            f"📦 <b>{_esc(plan['name'])}</b>\n"
+            f"💾 حجم: {_to_non_neg_int(plan.get('gb'), 0):,} گیگ\n"
+            f"💰 قیمت: {_to_non_neg_int(plan.get('price'), 0):,} تومان\n\n"
+            f"حجم تقریبی مورد نیازت: حدود {int(target):,} گیگ."
+        )
+        rows = [
+            [InlineKeyboardButton("🛒 خرید همین پلن", callback_data=f"buy:{plan_id}")],
+            [InlineKeyboardButton("🔁 دوباره بسنجم", callback_data="quiz:start")],
+            _home_row(),
+        ]
+        await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+
+# ---------------------------- مدیریت کد تخفیف (ادمین) ----------------------------
+async def discount_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg or not is_admin(user.id):
+        return
+    parts = (msg.text or "").split()[1:]
+    usage = (
+        "استفاده:\n"
+        "/discount add CODE PERCENT [MAX_USES]\n"
+        "/discount off CODE\n"
+        "/discount list"
+    )
+    if not parts:
+        await msg.reply_text(usage)
+        return
+    action = parts[0].lower()
+    if action == "add" and len(parts) >= 3:
+        code = _normalize_code(parts[1])
+        pct = _to_pos_int(parts[2].translate(_DIGIT_MAP))
+        max_uses = _to_non_neg_int(parts[3].translate(_DIGIT_MAP), 0) if len(parts) >= 4 else 0
+        if not code or not pct or pct > 90:
+            await msg.reply_text("کد و درصد معتبر وارد کنید (درصد بین ۱ و ۹۰).")
+            return
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                conn.execute(
+                    "INSERT INTO discount_codes (code, percent, max_uses, used_count, active, created_at) "
+                    "VALUES (?, ?, ?, 0, 1, ?) "
+                    "ON CONFLICT(code) DO UPDATE SET percent = excluded.percent, "
+                    "max_uses = excluded.max_uses, active = 1",
+                    (code, pct, max_uses, int(time.time())),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        await msg.reply_text(f"✅ کد {code} با {pct}٪ تخفیف فعال شد. سقف استفاده: {max_uses or 'نامحدود'}")
+        return
+    if action == "off" and len(parts) >= 2:
+        code = _normalize_code(parts[1])
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                cur = conn.execute("UPDATE discount_codes SET active = 0 WHERE code = ?", (code,))
+                conn.commit()
+                changed = cur.rowcount
+            finally:
+                conn.close()
+        await msg.reply_text("✅ کد غیرفعال شد." if changed else "کدی با این نام پیدا نشد.")
+        return
+    if action == "list":
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                rows = conn.execute("SELECT * FROM discount_codes ORDER BY created_at DESC LIMIT 30").fetchall()
+            finally:
+                conn.close()
+        if not rows:
+            await msg.reply_text("هیچ کد تخفیفی ثبت نشده.")
+            return
+        lines = [
+            f"{_esc(r['code'])}: {r['percent']}٪ | استفاده {r['used_count']}/{r['max_uses'] or '∞'} | "
+            f"{'فعال' if r['active'] else 'غیرفعال'}"
+            for r in rows
+        ]
+        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+    await msg.reply_text(usage)
+
+
+# ---------------------------- حساب کاربری و آموزش ----------------------------
+async def show_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    tier = user_tier_info(user.id)
+    services = list_user_services(user.id)
+    lines = [
+        "👤 <b>حساب کاربری</b>",
+        "",
+        f"🆔 شناسه‌ی شما: <code>{user.id}</code>",
+        f"💰 موجودی کیف پول: <b>{get_wallet_balance(user.id):,} تومان</b>",
+        f"📱 تعداد سرویس‌های فعال: <b>{len(services)}</b>",
+        f"🛍 مجموع خریدهای موفق: <b>{tier['total']:,} تومان</b>",
+    ]
+    if tier["name"]:
+        lines.append(f"🏅 سطح: <b>{_esc(tier['name'])}</b> ({tier['pct']}٪ تخفیف)")
+    else:
+        lines.append("🏅 سطح: هنوز سطحی ندارید")
+    await update.message.reply_text(
+        "\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=main_reply_keyboard(update)
+    )
+
+
+async def show_tutorial_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    rows: list[list[InlineKeyboardButton]] = []
+    for label, url in APP_LINKS:
+        rows.append([InlineKeyboardButton(f"⬇️ {label}", url=url)])
+    if TUTORIAL_URL.startswith("https://"):
+        rows.append([InlineKeyboardButton("📖 آموزش اتصال", url=TUTORIAL_URL)])
+    if not rows:
+        await update.message.reply_text(
+            "📚 فعلاً لینک آموزش و اپلیکیشن‌ها تنظیم نشده. برای راهنمایی با پشتیبانی در تماس باشید.",
+            reply_markup=main_reply_keyboard(update),
+        )
+        return
+    await update.message.reply_text(
+        "📚 <b>آموزش و دانلود اپلیکیشن</b>\n\nاپلیکیشن مورد نظرت رو از دکمه‌های زیر دانلود کن:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+HOME_NAV_CALLBACK = "nav:home"
+
+
+def _home_row() -> list[InlineKeyboardButton]:
+    return [InlineKeyboardButton("🏠 منوی اصلی", callback_data=HOME_NAV_CALLBACK)]
+
+
 def plans_inline_keyboard(
     context: ContextTypes.DEFAULT_TYPE,
     plans: list[dict[str, Any]],
@@ -2348,6 +2790,8 @@ def plans_inline_keyboard(
 ) -> InlineKeyboardMarkup:
     buttons: list[list[InlineKeyboardButton]] = []
     base_token = _register_uid_ref(context, target_uid) if (mode == "renew" and target_uid) else ""
+    if mode != "renew":
+        buttons.append([InlineKeyboardButton("🤔 کدوم پلن برای من مناسبه؟", callback_data="quiz:start")])
     for p in plans:
         pid = int(p["id"])
         price_val = _to_non_neg_int(p["price"], 0)
@@ -2362,6 +2806,7 @@ def plans_inline_keyboard(
     if mode == "renew" and base_token:
         custom_cb = f"gb_start:rn:{base_token}"
     buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه VPN (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
+    buttons.append(_home_row())
     return InlineKeyboardMarkup(buttons)
 
 
@@ -2370,7 +2815,7 @@ def topup_inline_keyboard() -> InlineKeyboardMarkup:
     row1 = [InlineKeyboardButton(f"{a // 1000}هزار ت", callback_data=f"topup:{a}") for a in amounts[:2]]
     row2 = [InlineKeyboardButton(f"{a // 1000}هزار ت", callback_data=f"topup:{a}") for a in amounts[2:]]
     row3 = [InlineKeyboardButton("✏️ مبلغ دلخواه", callback_data="topup:custom")]
-    return InlineKeyboardMarkup([row1, row2, row3])
+    return InlineKeyboardMarkup([row1, row2, row3, _home_row()])
 
 
 def order_payment_keyboard(order_id: int, has_wallet_enough: bool) -> InlineKeyboardMarkup:
@@ -2483,6 +2928,7 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         buttons.append([InlineKeyboardButton(
             f"📊 حجم و انقضای {str(s['service_name'])[:24]}", callback_data=f"svc_usage:{token}"
         )])
+    buttons.append(_home_row())
     if update.message:
         await update.message.reply_text(
             "\n".join(lines),
@@ -2510,6 +2956,7 @@ async def show_renew_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         label = f"🔄 {str(s['service_name'])[:28]}"
         buttons.append([InlineKeyboardButton(label, callback_data=cb_data)])
 
+    buttons.append(_home_row())
     await update.message.reply_text(
         "یکی از سرویس‌های زیر را برای تمدید انتخاب کنید:",
         reply_markup=InlineKeyboardMarkup(buttons),
@@ -2540,7 +2987,11 @@ async def _send_order_summary(
             await update.message.reply_text("شناسه سرویس برای تمدید پیدا نشد. لطفاً دوباره تلاش کنید.")
         return
 
+    disc = price_with_discount(user_id, _to_non_neg_int(plan_data["price"], 0))
+    plan_data = {**plan_data, "price": disc["final"]}
     order_id = create_order(user_id, plan_data, mode=mode, target_panel_uid=resolved_uid, svc=svc)
+    if disc["code"]:
+        consume_discount_code(user_id, disc["code"], order_id)
     wallet_bal = get_wallet_balance(user_id)
     amount = _to_non_neg_int(plan_data["price"], 0)
     gb_val = _to_non_neg_int(plan_data["gb"], 0)
@@ -2551,12 +3002,23 @@ async def _send_order_summary(
     context.user_data["state"] = "waiting_order_receipt"
     context.user_data["active_order_id"] = order_id
 
+    disc_txt = ""
+    if disc["pct"] and disc["base"] > disc["final"]:
+        label = (f"🏷 کد تخفیف ({disc['pct']}٪)" if disc["source"] == "code"
+                 else f"🏅 تخفیف سطح {_esc(disc['tier_name'])} ({disc['pct']}٪)")
+        disc_txt = (
+            f"💲 قیمت اصلی: <s>{disc['base']:,} تومان</s>\n"
+            f"{label}: <b>-{disc['base'] - disc['final']:,} تومان</b>\n"
+        )
+    if disc["dropped"]:
+        disc_txt += f"ℹ️ {_esc(disc['dropped'])}\n"
     txt = (
         f"🧾 سفارش شماره <b>#{order_id}</b> ایجاد شد.\n\n"
         f"📦 سرویس: {_esc(plan_data['name'])}\n"
         f"💾 حجم: <b>{gb_val:,} گیگابایت</b>\n"
         f"🕒 زمان: <b>{_format_time_limit(days_val)}</b>\n"
         f"👥 محدودیت کاربر: <b>{_format_user_limit()}</b>\n"
+        f"{disc_txt}"
         f"💵 مبلغ قابل پرداخت: <b>{amount:,} تومان</b>\n"
         f"💰 موجودی کیف پول شما: <b>{wallet_bal:,} تومان</b>\n\n"
         "روش پرداخت را انتخاب کنید یا <b>عکس رسید کارت‌به‌کارت</b> را همین‌جا ارسال نمایید:\n"
@@ -2844,6 +3306,43 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await msg.reply_text("لطفاً مبلغ را به صورت عدد مثبت (تومان) وارد کنید یا /cancel بزنید.")
             return
         await start_topup_flow(update, context, amount)
+        return
+
+    if state == "waiting_discount_code":
+        context.user_data["state"] = ""
+        code = _normalize_code(text)
+        problem = code_problem(user.id, code) if code else "❌ کدی وارد نشده است."
+        if problem:
+            await msg.reply_text(problem, reply_markup=main_reply_keyboard(update))
+            return
+        set_pending_code(user.id, code)
+        row = get_discount_code(code) or {"percent": 0}
+        await msg.reply_text(
+            f"✅ کد {code} ثبت شد. روی سفارش بعدیتون {int(row['percent'])}٪ تخفیف می‌ده "
+            "(اگه از تخفیف سطحتون بیشتر باشه).",
+            reply_markup=main_reply_keyboard(update),
+        )
+        return
+
+    if text == DISCOUNT_BUTTON:
+        _reset_user_flow(context)
+        context.user_data["state"] = "waiting_discount_code"
+        await msg.reply_text("🏷 کد تخفیفتون رو بفرستید. برای لغو /cancel بزنید.")
+        return
+
+    if text == TIER_BUTTON:
+        _reset_user_flow(context)
+        await show_tier_info(update, context)
+        return
+
+    if text == ACCOUNT_BUTTON:
+        _reset_user_flow(context)
+        await show_account(update, context)
+        return
+
+    if text == TUTORIAL_BUTTON:
+        _reset_user_flow(context)
+        await show_tutorial_menu(update, context)
         return
 
     if text == "🛒 خرید سرویس":
@@ -3387,6 +3886,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid, svc=svc)
         return
 
+    if data.startswith(QUIZ_CALLBACK_PREFIX):
+        await quiz_callback(update, context, data)
+        return
+
+    if data == HOME_NAV_CALLBACK:
+        _reset_user_flow(context)
+        await context.bot.send_message(
+            chat_id=q.message.chat_id,
+            text="🏠 منوی اصلی 👇",
+            reply_markup=main_reply_keyboard(update),
+        )
+        return
+
     if data == "gb_back":
         mode = str(context.user_data.get("gb_mode") or "new")
         target_uid = str(context.user_data.get("gb_target_uid") or "")
@@ -3640,6 +4152,7 @@ def main() -> None:
     app.add_handler(CommandHandler("stickeroff", stickeroff_cmd))
     app.add_handler(CommandHandler("admin", lambda u, c: show_admin_panel(u, c)))
     app.add_handler(MessageHandler(filters.Sticker.ALL, sticker_capture))
+    app.add_handler(CommandHandler("discount", discount_cmd))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
