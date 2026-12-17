@@ -2038,14 +2038,29 @@ def _volume_label(gb: float | int) -> str:
     return f"{gb:g} گیگابایت"
 
 
+_FREE_TEST_BUSY: set[int] = set()
+
+
 async def free_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.message
     if not user or not msg:
         return
+    # وقتی کاربر چند بار دکمه رو می‌زنه، فقط یک ساخت انجام می‌شه و بقیه منتظر می‌مونن
+    if user.id in _FREE_TEST_BUSY:
+        await msg.reply_text("⏳ تست رایگان شما در حال ساخته، چند ثانیه صبر کنید.")
+        return
     if not _claim_free_test(user.id):
         await msg.reply_text("🆓 شما قبلاً تست رایگان گرفته‌اید. برای خرید سرویس از «🛒 خرید سرویس» استفاده کنید.")
         return
+    _FREE_TEST_BUSY.add(user.id)
+    try:
+        await _create_free_test(msg, user)
+    finally:
+        _FREE_TEST_BUSY.discard(user.id)
+
+
+async def _create_free_test(msg: Any, user: Any) -> None:
 
     order = {
         "id": int(time.time()),
