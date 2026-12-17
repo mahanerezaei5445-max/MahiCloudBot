@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import math
+import random
 import tempfile
 import os
 import re
@@ -127,11 +128,15 @@ PANEL_DEVICES = max(1, min(10, int(float(os.getenv("PANEL_DEVICES", "1") or 1)))
 REF_ENABLED = (os.getenv("REF_ENABLED", "1") or "1").strip().lower() in ("1", "true", "yes", "on")
 REF_BATCH = max(1, _env_int("REF_BATCH", 10))            # هر چند دعوت موفق = یک هدیه
 REF_GIFT_GB = max(1, _env_int("REF_GIFT_GB", 20))        # حجم هر هدیه (گیگ)
+REF_HINT = f"با هر {REF_BATCH:,} دعوت موفق، {REF_GIFT_GB:,} گیگ رایگان بگیر."  # از متغیرهای بالا ساخته می‌شود
 REF_GIFT_DAYS = max(0, _env_int("REF_GIFT_DAYS", 30))    # مدت هدیه (روز)؛ ۰ = بدون انقضا
 REF_CLAIM_CALLBACK = "ref_claim"
 REF_BUTTON_TEXT = "🎁 دعوت دوستان"
 GIFT_CARD_BUTTON = "🎁 کارت هدیه"
 ADMIN_PANEL_BUTTON = "⚙️ مدیریت"
+FREE_TEST_BUTTON = "🆓 تست رایگان"
+FREE_TEST_GB = 0.2
+FREE_TEST_DAYS = 1
 GIFT_MAX_FAILS = 5
 # اگه ۰ باشه، دکمه‌ی کارت هدیه فقط برای مدیران دیده میشه؛ اگه ۱ باشه برای همه
 GIFT_CARD_PUBLIC = (os.getenv("GIFT_CARD_PUBLIC", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
@@ -182,6 +187,19 @@ def _to_pos_int(value: Any) -> int | None:
         return n if n > 0 else None
     except (ValueError, TypeError):
         return None
+
+
+def _to_gb_value(value: Any, default: float = 1) -> float | int:
+    """حجم بر حسب گیگ؛ عدد صحیح برمی‌گرداند، یا اعشاری (مثل ۰.۲) اگه لازم باشه."""
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        f = float(str(value).strip())
+        if f < 0:
+            return default
+        return int(f) if f == int(f) else round(f, 3)
+    except (ValueError, TypeError):
+        return default
 
 
 def _to_non_neg_int(value: Any, default: int = 0) -> int:
@@ -1211,7 +1229,7 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
     order_id = _to_pos_int(order.get("id")) or 0
     user_id = _to_pos_int(order.get("user_id")) or 0
     days = _to_non_neg_int(order.get("days"), 0)
-    gb = _to_non_neg_int(order.get("gb"), 1)
+    gb = _to_gb_value(order.get("gb"), 1)
     mode = str(order.get("mode") or "new")
     target_uid = str(order.get("target_panel_uid") or "").strip()
 
@@ -1301,6 +1319,10 @@ def _init_feature_tables() -> None:
                 CREATE TABLE IF NOT EXISTS bot_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS free_tests (
+                    user_id INTEGER PRIMARY KEY,
+                    created_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS notify_state (
                     service_id INTEGER NOT NULL,
@@ -1662,6 +1684,7 @@ async def _announce(bot: Any, text: str) -> bool:
     if not ANNOUNCE_CHAT:
         return False
     try:
+        await _sticker_before(bot, ANNOUNCE_CHAT)
         await bot.send_message(chat_id=ANNOUNCE_CHAT, text=text)
         return True
     except (TelegramError, Exception) as exc:  # noqa: BLE001
@@ -1693,6 +1716,7 @@ async def maintenance_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     chat = update.effective_chat
     if chat:
         try:
+            await _sticker_before(context.bot, chat.id)
             await context.bot.send_message(chat_id=chat.id, text=MAINT_USER_TEXT.format(m=remain))
         except TelegramError:
             pass
@@ -1737,7 +1761,7 @@ BOT_DESCRIPTION = (
     "به Mahi Cloud خوش اومدی 🌊\n"
     "فیلترشکن و کانفیگ سریع و پایدار برای V2rayNG و V2Box.\n"
     "برای شروع دکمه‌ی Start رو بزن 🚀\n"
-    "🎁 با دعوت دوستانت گیگ رایگان بگیر."
+    "🎁 " + REF_HINT
 )
 BOT_SHORT_DESCRIPTION = "فیلترشکن و کانفیگ سریع و پایدار 🌊"
 
@@ -1810,10 +1834,20 @@ async def _background_loop(bot: Any) -> None:
 # ------------------------------------------------------------------
 # استیکر متحرک قبل از پیام‌های ربات (مدیر یک استیکر می‌فرسته تا ذخیره بشه)
 # ------------------------------------------------------------------
+def _sticker_ids() -> list[str]:
+    raw = get_setting("anim_stickers", "")
+    try:
+        ids = json.loads(raw) if raw else []
+    except (ValueError, TypeError):
+        ids = []
+    return [str(x) for x in ids if x]
+
+
 async def _sticker_before(bot: Any, chat_id: int) -> None:
-    fid = get_setting("anim_sticker", "")
-    if not fid or not chat_id:
+    ids = _sticker_ids()
+    if not ids or not chat_id:
         return
+    fid = random.choice(ids)
     try:
         await bot.send_sticker(chat_id=chat_id, sticker=fid)
     except TelegramError as exc:
@@ -1825,12 +1859,15 @@ async def sticker_capture(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     msg = update.message
     if not user or not msg or not msg.sticker or not is_admin(user.id):
         return
-    set_setting("anim_sticker", msg.sticker.file_id)
+    ids = _sticker_ids()
+    if msg.sticker.file_id not in ids:
+        ids.append(msg.sticker.file_id)
+    set_setting("anim_stickers", json.dumps(ids[-30:]))
     if msg.sticker.is_animated or msg.sticker.is_video:
-        note = "از این به بعد قبل از پیام‌های خودکار و خوش‌آمدگویی ارسال می‌شود."
+        note = "از این به بعد قبل از پیام‌های خودکار، یکی از استیکرها به‌صورت تصادفی ارسال می‌شود."
     else:
         note = "⚠️ این استیکر ساده (غیرمتحرک) است. برای متحرک، استیکر انیمیشنی بفرستید."
-    await msg.reply_text(f"✅ استیکر ذخیره شد. {note}\nبرای حذف: /stickeroff")
+    await msg.reply_text(f"✅ استیکر ذخیره شد ({len(ids[-30:])} استیکر). {note}\nبرای حذف همه: /stickeroff")
 
 
 async def stickeroff_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1838,8 +1875,8 @@ async def stickeroff_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg = update.message
     if not user or not msg or not is_admin(user.id):
         return
-    set_setting("anim_sticker", "")
-    await msg.reply_text("استیکر خودکار حذف شد.")
+    set_setting("anim_stickers", "")
+    await msg.reply_text("همه‌ی استیکرهای خودکار حذف شد.")
 
 
 # ------------------------------------------------------------------
@@ -1849,7 +1886,7 @@ INACTIVE_TEXT = (
     "👋 سلام {name}!\n"
     "چند روزه که سرویسی از ما نخریدی. اگه اتصال پایدار و سریع می‌خوای، "
     "همین الان از دکمه‌ی زیر سرویس تازه بخر 👇\n"
-    "🎁 هم می‌تونی با دعوت دوستانت گیگ هدیه بگیری."
+    "🎁 " + REF_HINT
 )
 
 
@@ -1900,7 +1937,7 @@ def _admin_panel_text() -> str:
         maint = f"🔧 روشن (حدود {mins} دقیقه مونده)"
     else:
         maint = "✅ خاموش"
-    sticker = "فعال" if get_setting("anim_sticker", "") else "غیرفعال"
+    sticker = "فعال" if _sticker_ids() else "غیرفعال"
     return (
         "⚙️ <b>پنل مدیریت</b>\n\n"
         f"حالت تعمیر: {maint}\n"
@@ -1966,6 +2003,95 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await q.edit_message_text(_admin_panel_text(), parse_mode=ParseMode.HTML, reply_markup=_admin_panel_markup())
     except TelegramError:
         pass
+
+
+# ------------------------------------------------------------------
+# تست رایگان (هر کاربر یک بار)
+# ------------------------------------------------------------------
+def _claim_free_test(user_id: int) -> bool:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO free_tests (user_id, created_at) VALUES (?, ?)",
+                (user_id, int(time.time())),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        finally:
+            conn.close()
+
+
+def _release_free_test(user_id: int) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute("DELETE FROM free_tests WHERE user_id = ?", (user_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _volume_label(gb: float | int) -> str:
+    if gb < 1:
+        return f"{int(round(gb * 1000))} مگابایت"
+    return f"{gb:g} گیگابایت"
+
+
+async def free_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg:
+        return
+    if not _claim_free_test(user.id):
+        await msg.reply_text("🆓 شما قبلاً تست رایگان گرفته‌اید. برای خرید سرویس از «🛒 خرید سرویس» استفاده کنید.")
+        return
+
+    order = {
+        "id": int(time.time()),
+        "user_id": user.id,
+        "gb": FREE_TEST_GB,
+        "days": FREE_TEST_DAYS,
+        "mode": "new",
+        "svc": "vpn",
+        "plan_name": "تست رایگان",
+        "target_panel_uid": "",
+    }
+    ok, panel_uid, link, info = await provision_or_renew_panel_service(order)
+    gb_used = FREE_TEST_GB
+    if not ok and FREE_TEST_GB < 1:
+        # اگه پنل حجم اعشاری رو نپذیرفت، به ۱ گیگ برمی‌گردیم
+        log.warning("free test %s GB refused by panel (%s); retrying with 1 GB", FREE_TEST_GB, info)
+        order["gb"] = 1
+        ok, panel_uid, link, info = await provision_or_renew_panel_service(order)
+        gb_used = 1
+    if not ok:
+        _release_free_test(user.id)
+        log.error("free test failed for %s: %s", user.id, info)
+        await msg.reply_text("❌ ساخت تست رایگان ناموفق بود. کمی بعد دوباره امتحان کنید یا با پشتیبانی هماهنگ کنید.")
+        return
+
+    service_name = f"تست رایگان ({_volume_label(gb_used)} | {_format_time_limit(FREE_TEST_DAYS)})"
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO services (user_id, panel_uid, service_name, config_link, created_at) VALUES (?, ?, ?, ?, ?)",
+                (user.id, panel_uid, service_name, link or "", int(time.time())),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    lines = [
+        "🆓 تست رایگان شما فعال شد.",
+        f"💾 حجم: {_volume_label(gb_used)}",
+        f"🕒 زمان: {_format_time_limit(FREE_TEST_DAYS)}",
+    ]
+    if link:
+        lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
+    lines.append("برای ادامه و خرید حجم بیشتر، از «🛒 خرید سرویس» استفاده کنید.")
+    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 _FULFILLING: set[int] = set()
@@ -2129,7 +2255,7 @@ def main_reply_keyboard(update: Any = None) -> ReplyKeyboardMarkup:
         [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
         [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
     ]
-    row = []
+    row = [KeyboardButton(FREE_TEST_BUTTON)]
     if is_admin(user_id):
         row.append(KeyboardButton(ADMIN_PANEL_BUTTON))
     if REF_ENABLED:
@@ -2715,6 +2841,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await show_admin_panel(update, context)
         return
 
+    if text == FREE_TEST_BUTTON:
+        _reset_user_flow(context)
+        await free_test_cmd(update, context)
+        return
+
     if text == REF_BUTTON_TEXT and REF_ENABLED:
         _reset_user_flow(context)
         await show_referral_menu(update, context)
@@ -2777,7 +2908,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await _sticker_before(context.bot, update.effective_chat.id if update.effective_chat else 0)
     await update.message.reply_text(
-        f"سلام {_esc(_user_display_name(user))} 👋\nبه ربات فروش و مدیریت سرویس خوش آمدید.",
+        f"سلام {_esc(_user_display_name(user))} جان 👋\nبه ربات خودت خوش اومدی 🌊\nاز منوی پایین یه گزینه انتخاب کن 👇",
         reply_markup=main_reply_keyboard(update),
         parse_mode=ParseMode.HTML,
     )
