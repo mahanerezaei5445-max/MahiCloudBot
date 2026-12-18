@@ -135,8 +135,14 @@ REF_BUTTON_TEXT = "🎁 دعوت دوستان"
 GIFT_CARD_BUTTON = "🎁 کارت هدیه"
 ADMIN_PANEL_BUTTON = "⚙️ مدیریت"
 FREE_TEST_BUTTON = "🆓 تست رایگان"
+FREE_SUB_BUTTON = "🎁 اشتراک رایگان"
 FREE_TEST_GB = 0.2
 FREE_TEST_DAYS = 1
+# بازی تاس: عدد ۶ جایزه داره، هر چند روز یک بار
+DICE_WIN_VALUE = 6
+DICE_GB = 0.5
+DICE_DAYS = 2
+DICE_COOLDOWN_DAYS = 3
 GIFT_MAX_FAILS = 5
 # اگه ۰ باشه، دکمه‌ی کارت هدیه فقط برای مدیران دیده میشه؛ اگه ۱ باشه برای همه
 GIFT_CARD_PUBLIC = (os.getenv("GIFT_CARD_PUBLIC", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
@@ -897,7 +903,7 @@ async def _maybe_credit_referral(update: Update, context: ContextTypes.DEFAULT_T
 
 async def show_referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    msg = update.message
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
     if not user or not msg:
         return
     total, used, ready = referral_stats(user.id)
@@ -2117,9 +2123,28 @@ def _volume_label(gb: float | int) -> str:
 _FREE_TEST_BUSY: set[int] = set()
 
 
+async def show_free_sub_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    rows = [
+        [InlineKeyboardButton("🆓 اکانت تست رایگان", callback_data="free:test")],
+        [InlineKeyboardButton("🎲 پرتاب تاس", callback_data="free:dice")],
+    ]
+    if REF_ENABLED:
+        rows.append([InlineKeyboardButton("👥 دعوت دوستان", callback_data="free:ref")])
+    rows.append(_home_row())
+    await update.message.reply_text(
+        "🎁 <b>اشتراک رایگان</b>\n"
+        f"{SEP}\n"
+        "یکی از گزینه‌ها رو انتخاب کن 👇",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
 async def free_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    msg = update.message
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
     if not user or not msg:
         return
     # وقتی کاربر چند بار دکمه رو می‌زنه، فقط یک ساخت انجام می‌شه و بقیه منتظر می‌مونن
@@ -2183,6 +2208,122 @@ async def _create_free_test(msg: Any, user: Any) -> None:
         lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
     lines.append("🛒 برای خرید حجم بیشتر، از «خرید سرویس» استفاده کن.")
     await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+# ---------------------------- بازی تاس ----------------------------
+_DICE_BUSY: set[int] = set()
+
+
+def _ensure_dice_table() -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS dice_plays (user_id INTEGER PRIMARY KEY, last_at INTEGER NOT NULL, won INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _dice_last_play(user_id: int) -> int:
+    _ensure_dice_table()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT last_at FROM dice_plays WHERE user_id = ?", (user_id,)).fetchone()
+            return int(row["last_at"]) if row else 0
+        finally:
+            conn.close()
+
+
+def _dice_set_play(user_id: int, won: bool) -> None:
+    _ensure_dice_table()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO dice_plays (user_id, last_at, won) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET last_at = excluded.last_at, won = excluded.won",
+                (user_id, int(time.time()), 1 if won else 0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+async def dice_game(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    q = update.callback_query
+    msg = q.message if q else update.message
+    if not user or not msg:
+        return
+    if user.id in _DICE_BUSY:
+        await msg.reply_text("🎲 تاس قبلی هنوز داره می‌چرخه، چند ثانیه صبر کن.")
+        return
+    now = int(time.time())
+    wait = _dice_last_play(user.id) + DICE_COOLDOWN_DAYS * 86400 - now
+    if wait > 0:
+        if wait >= 86400:
+            left = f"{-(-wait // 86400)} روز دیگه"
+        else:
+            left = f"{-(-wait // 3600)} ساعت دیگه"
+        await msg.reply_text(
+            f"🎲 هر {DICE_COOLDOWN_DAYS} روز یک بار می‌تونی تاس بندازی.\nتاس بعدی شما: {left}."
+        )
+        return
+
+    _DICE_BUSY.add(user.id)
+    try:
+        sent = await msg.reply_dice(emoji="🎲")
+        value = int(sent.dice.value) if sent and sent.dice else 0
+        await asyncio.sleep(3)
+        if value != DICE_WIN_VALUE:
+            _dice_set_play(user.id, won=False)
+            await msg.reply_text(
+                f"🎲 عدد {value} اومد؛ این بار شش نیومد!\n"
+                f"{DICE_COOLDOWN_DAYS} روز دیگه دوباره شانستون رو امتحان کنید. "
+                "تا اون موقع با دعوت دوستان هم می‌تونید سرویس رایگان بگیرید."
+            )
+            return
+
+        order = {
+            "id": int(time.time()),
+            "user_id": user.id,
+            "gb": DICE_GB,
+            "days": DICE_DAYS,
+            "mode": "new",
+            "svc": "vpn",
+            "plan_name": "جایزه‌ی تاس",
+            "target_panel_uid": "",
+        }
+        ok, panel_uid, link, info = await provision_or_renew_panel_service(order)
+        if not ok:
+            log.error("dice prize failed for %s: %s", user.id, info)
+            await msg.reply_text("❌ ساخت جایزه انجام نشد.\nکمی بعد دوباره امتحان کن یا با پشتیبانی در تماس باش.")
+            return
+        _dice_set_play(user.id, won=True)
+        service_name = f"جایزه‌ی تاس ({_volume_label(DICE_GB)} | {_format_time_limit(DICE_DAYS)})"
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                conn.execute(
+                    "INSERT INTO services (user_id, panel_uid, service_name, config_link, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (user.id, panel_uid, service_name, link or "", int(time.time())),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        lines = [
+            "🎉 <b>شش اومد! جایزه‌ت فعال شد</b>",
+            f"💾 حجم: {_volume_label(DICE_GB)}",
+            f"🕒 زمان: {_format_time_limit(DICE_DAYS)}",
+        ]
+        if link:
+            lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
+        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    finally:
+        _DICE_BUSY.discard(user.id)
 
 
 _FULFILLING: set[int] = set()
@@ -2343,11 +2484,11 @@ def main_reply_keyboard(update: Any = None) -> ReplyKeyboardMarkup:
     user_id = int(user.id) if user else 0
     rows = [
         [KeyboardButton("🛒 خرید سرویس"), KeyboardButton("🔄 تمدید سرویس")],
-        [KeyboardButton("💰 کیف پول و شارژ"), KeyboardButton("📱 سرویس‌های من")],
-        [KeyboardButton(ACCOUNT_BUTTON), KeyboardButton(TUTORIAL_BUTTON)],
-        [KeyboardButton("☎️ پشتیبانی"), KeyboardButton("📖 راهنما")],
+        [KeyboardButton("📱 سرویس‌های من"), KeyboardButton("💰 کیف پول و شارژ")],
+        [KeyboardButton(FREE_SUB_BUTTON)],
+        [KeyboardButton(ACCOUNT_BUTTON), KeyboardButton("☎️ پشتیبانی")],
     ]
-    last = [KeyboardButton(FREE_TEST_BUTTON)]
+    last = [KeyboardButton("📖 راهنما")]
     if REF_ENABLED:
         last.append(KeyboardButton(REF_BUTTON_TEXT))
     if _gift_visible(user_id):
@@ -2812,7 +2953,8 @@ async def show_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def show_tutorial_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
+    if not msg:
         return
     rows: list[list[InlineKeyboardButton]] = []
     for label, url in APP_LINKS:
@@ -2820,12 +2962,12 @@ async def show_tutorial_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if TUTORIAL_URL.startswith("https://"):
         rows.append([InlineKeyboardButton("📖 آموزش اتصال", url=TUTORIAL_URL)])
     if not rows:
-        await update.message.reply_text(
+        await msg.reply_text(
             "📚 فعلاً لینک آموزش و اپلیکیشن‌ها تنظیم نشده. برای راهنمایی با پشتیبانی در تماس باشید.",
             reply_markup=main_reply_keyboard(update),
         )
         return
-    await update.message.reply_text(
+    await msg.reply_text(
         "📚 <b>آموزش و دانلود اپلیکیشن</b>\n\nاپلیکیشن مورد نظرت رو از دکمه‌های زیر دانلود کن:",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(rows),
@@ -3008,6 +3150,7 @@ async def show_plans_menu(
                  "یکی از پلن‌ها یا حجم دلخواه رو انتخاب کن 👇")
     else:
         title = ("🛒 <b>خرید سرویس</b>\n"
+                 f"{SEP}\n"
                  "پلن آماده یا حجم دلخواه رو انتخاب کن 👇\n"
                  "<i>همه‌ی سرویس‌ها زمان و کاربر نامحدود دارن.</i>")
     kb = plans_inline_keyboard(context, plans, mode=mode, target_uid=target_uid)
@@ -3025,8 +3168,9 @@ async def show_wallet_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     bal = get_wallet_balance(user.id)
     txt = (
         "💰 <b>کیف پول</b>\n"
-        f"موجودی فعلی: <b>{bal:,} تومان</b>\n\n"
-        "➕ برای افزایش موجودی یکی از مبالغ زیر رو انتخاب کن یا مبلغ دلخواه بفرست:"
+        f"{SEP}\n"
+        f"موجودی: <b>{bal:,} تومان</b>\n\n"
+        "برای افزایش موجودی، یکی از مبالغ زیر رو انتخاب کن یا مبلغ دلخواه بفرست 👇"
     )
     if update.message:
         await update.message.reply_text(txt, reply_markup=topup_inline_keyboard(), parse_mode=ParseMode.HTML)
@@ -3477,6 +3621,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await show_admin_panel(update, context)
         return
 
+    if text == FREE_SUB_BUTTON:
+        _reset_user_flow(context)
+        await show_free_sub_menu(update, context)
+        return
+
     if text == FREE_TEST_BUTTON:
         _reset_user_flow(context)
         await free_test_cmd(update, context)
@@ -3548,6 +3697,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "🌊 به Mahi Cloud خوش اومدی.\n"
         "👇 از منوی پایین یکی از گزینه‌ها رو انتخاب کن.",
         reply_markup=main_reply_keyboard(update),
+        parse_mode=ParseMode.HTML,
+    )
+    await update.message.reply_text(
+        "📚 <b>آموزش و اپلیکیشن</b>\nاگه تازه‌کاری، از اینجا اپ و آموزش اتصال رو بگیر.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 آموزش و اپلیکیشن‌ها", callback_data="inl:tut")]]),
         parse_mode=ParseMode.HTML,
     )
 
@@ -3920,6 +4074,25 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     data = q.data or ""
     if not data:
+        return
+
+    if data == "inl:tut":
+        await show_tutorial_menu(update, context)
+        return
+
+    if data == "free:test":
+        _reset_user_flow(context)
+        await free_test_cmd(update, context)
+        return
+
+    if data == "free:dice":
+        await dice_game(update, context)
+        return
+
+    if data == "free:ref":
+        if REF_ENABLED:
+            _reset_user_flow(context)
+            await show_referral_menu(update, context)
         return
 
     user_id = q.from_user.id
