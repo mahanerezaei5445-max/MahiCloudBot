@@ -180,6 +180,7 @@ DISCOUNT_TIERS = _load_tiers()
 DISCOUNT_BUTTON = "🏷 کد تخفیف"
 TIER_BUTTON = "🏅 سطح و تخفیف من"
 QUIZ_CALLBACK_PREFIX = "quiz:"
+SEP = "┈" * 18  # جداکننده‌ی بخش‌های پیام
 ACCOUNT_BUTTON = "👤 حساب کاربری"
 TUTORIAL_BUTTON = "📚 آموزش و اپلیکیشن‌ها"
 # لینک دانلود اپلیکیشن‌ها: JSON مثل [["V2rayNG","https://..."],["V2Box","https://..."]]
@@ -859,7 +860,7 @@ async def claim_referral_gift(context: ContextTypes.DEFAULT_TYPE, user_id: int) 
         if link:
             lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
         else:
-            lines.append("ℹ️ لینک سرویس در پنل ثبت شد؛ در صورت نیاز با پشتیبانی هماهنگ کنید.")
+            lines.append("ℹ️ لینک سرویس ثبت شد. اگه لینک رو پیدا نکردی، با پشتیبانی هماهنگ کن.")
         try:
             await context.bot.send_message(chat_id=user_id, text="\n".join(lines), parse_mode=ParseMode.HTML)
         except TelegramError as exc:
@@ -908,7 +909,7 @@ async def show_referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"✅ هدیه‌ی قابل دریافت: {ready:,}\n"
         f"⏳ تا هدیه‌ی بعدی: {left:,} نفر\n\n"
         f"🔗 لینک دعوت شما:\n<code>{_esc(link)}</code>\n\n"
-        "دعوت وقتی حساب میشه که کسی از این لینک وارد ربات شه و عضو کانال هم باشه."
+        "💡 دعوت وقتی ثبت می‌شه که نفر دعوت‌شده از این لینک وارد ربات بشه و عضو کانال هم باشه."
     )
     markup = None
     if ready:
@@ -1735,7 +1736,7 @@ async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # حالت تعمیر و اعلان‌ها
 # ------------------------------------------------------------------
 MAINT_USER_TEXT = "🔧 ربات در حال به‌روزرسانی است و تا حدود {m} دقیقه دیگه در دسترس قرار می‌گیرد. لطفاً کمی صبر کنید 🙏"
-MAINT_CHANNEL_TEXT = "🔧 ربات برای به‌روزرسانی موقتاً در دسترس نیست.\nتا {m} دقیقه دیگه در دسترس قرار می‌گیرد 🙏\nممنون از صبر شما عزیزان 🌊"
+MAINT_CHANNEL_TEXT = "🔧 ربات برای به‌روزرسانی موقتاً از دسترس خارج می‌شود.\nتا {m} دقیقه دیگه در دسترس قرار می‌گیرد 🙏\nممنون از صبر شما عزیزان 🌊"
 MAINT_BACK_TEXT = "✅ به‌روزرسانی ربات تموم شد و دوباره در دسترس است. ممنون از صبوری‌تون 🙏"
 MAINT_RESTART_TEXT = "🔧 ربات در حال به‌روزرسانی است و به‌زودی دوباره برمی‌گرده."
 
@@ -2119,10 +2120,10 @@ async def free_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     # وقتی کاربر چند بار دکمه رو می‌زنه، فقط یک ساخت انجام می‌شه و بقیه منتظر می‌مونن
     if user.id in _FREE_TEST_BUSY:
-        await msg.reply_text("⏳ تست رایگان شما در حال ساخته، چند ثانیه صبر کنید.")
+        await msg.reply_text("⏳ تست رایگانت در حال ساخته شدنه.\nچند ثانیه دیگه صبر کن.")
         return
     if not _claim_free_test(user.id):
-        await msg.reply_text("🆓 شما قبلاً تست رایگان گرفته‌اید. برای خرید سرویس از «🛒 خرید سرویس» استفاده کنید.")
+        await msg.reply_text("🆓 تست رایگان قبلاً برای تو استفاده شده.\nبرای خرید سرویس، از «🛒 خرید سرویس» استفاده کن.")
         return
     _FREE_TEST_BUSY.add(user.id)
     try:
@@ -2154,7 +2155,7 @@ async def _create_free_test(msg: Any, user: Any) -> None:
     if not ok:
         _release_free_test(user.id)
         log.error("free test failed for %s: %s", user.id, info)
-        await msg.reply_text("❌ ساخت تست رایگان ناموفق بود. کمی بعد دوباره امتحان کنید یا با پشتیبانی هماهنگ کنید.")
+        await msg.reply_text("❌ ساخت تست رایگان انجام نشد.\nکمی بعد دوباره امتحان کن یا با پشتیبانی در تماس باش.")
         return
 
     service_name = f"تست رایگان ({_volume_label(gb_used)} | {_format_time_limit(FREE_TEST_DAYS)})"
@@ -2170,13 +2171,13 @@ async def _create_free_test(msg: Any, user: Any) -> None:
             conn.close()
 
     lines = [
-        "🆓 تست رایگان شما فعال شد.",
+        "🆓 <b>تست رایگانت فعال شد!</b>",
         f"💾 حجم: {_volume_label(gb_used)}",
         f"🕒 زمان: {_format_time_limit(FREE_TEST_DAYS)}",
     ]
     if link:
         lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
-    lines.append("برای ادامه و خرید حجم بیشتر، از «🛒 خرید سرویس» استفاده کنید.")
+    lines.append("🛒 برای خرید حجم بیشتر، از «خرید سرویس» استفاده کن.")
     await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
@@ -2217,9 +2218,9 @@ async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: 
         return False, "ثبت نهایی سفارش در دیتابیس انجام نشد."
 
     msg_lines = [
-        "✅ سرویس شما با موفقیت فعال شد.",
+        "✅ <b>سرویس شما فعال شد!</b>",
         f"📦 پلن: {_esc(plan_name)}",
-        f"💾 حجم: {gb_val:,} گیگابایت",
+        f"💾 حجم: {gb_val:,} گیگ",
         f"🕒 زمان: {_format_time_limit(days_val)}",
         f"👥 محدودیت کاربر: {_format_user_limit()}",
     ]
@@ -2228,7 +2229,7 @@ async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: 
     if link:
         msg_lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
     else:
-        msg_lines.append("ℹ️ لینک سرویس در پنل ثبت شد؛ در صورت نیاز با پشتیبانی هماهنگ کنید.")
+        msg_lines.append("ℹ️ لینک سرویس ثبت شد. اگه لینک رو پیدا نکردی، با پشتیبانی هماهنگ کن.")
 
     target_chat_id = _to_pos_int(order.get("user_id"))
     if target_chat_id:
@@ -2249,11 +2250,11 @@ async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: 
 # ------------------------------------------------------------------
 _MEMBER_STATUSES = {"creator", "administrator", "member"}
 JOIN_PROMPT_TEXT = (
-    "🔒 برای استفاده از ربات ابتدا باید در کانال ما عضو شوید.\n"
-    "بعد از عضویت، دکمه «✅ عضو شدم» را بزنید."
+    "🔒 برای استفاده از ربات، اول باید عضو کانال ما بشی.\n"
+    "بعد از عضویت، دکمه‌ی «✅ عضو شدم» رو بزن."
 )
 NOT_YET_MEMBER_TEXT = (
-    "هنوز عضو کانال نشده‌اید. ابتدا عضو شوید و سپس دوباره دکمه «✅ عضو شدم» را بزنید."
+    "⚠️ هنوز عضو کانال نشدی.\nاول عضو شو و بعد دوباره «✅ عضو شدم» رو بزن."
 )
 
 
@@ -2398,16 +2399,17 @@ def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "
 
     svc_label = "🔐 وایرگارد" if svc == "wg" else "🛡 VPN"
     return (
-        "💼 <b>فاکتور خرید</b>"
-        f"{header_extra}\n\n"
-        f"🔌 نوع سرویس: <b>{svc_label}</b>\n\n"
-        f"• حجم: <b>{gb_display}</b>\n\n"
-        "🕒 زمان: <b>زمان نامحدود</b>\n\n"
-        "👥 محدودیت کاربر: <b>بدون محدودیت</b>\n\n"
-        f"💵 مبلغ: <b>{amount_display}</b>\n\n"
-        "↩️ حجم موردنظر خود را با دکمه‌های زیر وارد کنید.\n"
-        f"💲 هر گیگ: <b>{price_per_gb(svc):,} تومان</b>\n"
-        f"✔️ حجم انتخاب‌شده: <b>{selected_display}</b>"
+        f"💼 <b>فاکتور خرید</b>{header_extra}\n"
+        f"{SEP}\n"
+        f"🔌 نوع سرویس: <b>{svc_label}</b>\n"
+        f"💾 حجم: <b>{gb_display}</b>\n"
+        "🕒 زمان: <b>نامحدود</b>\n"
+        "👥 کاربر: <b>نامحدود</b>\n"
+        f"{SEP}\n"
+        f"💵 مبلغ: <b>{amount_display}</b>\n"
+        f"💲 قیمت هر گیگ: <b>{price_per_gb(svc):,} تومان</b>\n"
+        f"{SEP}\n"
+        "👇 حجم موردنظرت رو با دکمه‌های زیر وارد کن."
     )
 
 
@@ -2738,10 +2740,12 @@ async def show_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     lines = [
         "👤 <b>حساب کاربری</b>",
         "",
+        SEP,
         f"🆔 شناسه‌ی شما: <code>{user.id}</code>",
         f"💰 موجودی کیف پول: <b>{get_wallet_balance(user.id):,} تومان</b>",
         f"📱 تعداد سرویس‌های فعال: <b>{len(services)}</b>",
         f"🛍 مجموع خریدهای موفق: <b>{tier['total']:,} تومان</b>",
+        SEP,
     ]
     if tier["name"]:
         lines.append(f"🏅 سطح: <b>{_esc(tier['name'])}</b> ({tier['pct']}٪ تخفیف)")
@@ -2792,7 +2796,7 @@ def plans_inline_keyboard(
     for p in plans:
         pid = int(p["id"])
         price_val = _to_non_neg_int(p["price"], 0)
-        label = f"{p['name']} — {price_val:,} ت"
+        label = f"📦 {p['name']} | {price_val:,} تومان"
         if mode == "renew" and base_token:
             cb_data = f"rnp:{pid}:{base_token}"
         else:
@@ -2802,15 +2806,15 @@ def plans_inline_keyboard(
     custom_cb = "gb_start:new"
     if mode == "renew" and base_token:
         custom_cb = f"gb_start:rn:{base_token}"
-    buttons.append([InlineKeyboardButton(f"🔢 حجم دلخواه VPN (هر گیگ {PRICE_PER_GB:,} ت)", callback_data=custom_cb)])
+    buttons.append([InlineKeyboardButton(f"🧩 حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان)", callback_data=custom_cb)])
     buttons.append(_home_row())
     return InlineKeyboardMarkup(buttons)
 
 
 def topup_inline_keyboard() -> InlineKeyboardMarkup:
     amounts = [50000, 100000, 200000, 500000]
-    row1 = [InlineKeyboardButton(f"{a // 1000}هزار ت", callback_data=f"topup:{a}") for a in amounts[:2]]
-    row2 = [InlineKeyboardButton(f"{a // 1000}هزار ت", callback_data=f"topup:{a}") for a in amounts[2:]]
+    row1 = [InlineKeyboardButton(f"💵 {a // 1000:,} هزار تومان", callback_data=f"topup:{a}") for a in amounts[:2]]
+    row2 = [InlineKeyboardButton(f"💵 {a // 1000:,} هزار تومان", callback_data=f"topup:{a}") for a in amounts[2:]]
     row3 = [InlineKeyboardButton("✏️ مبلغ دلخواه", callback_data="topup:custom")]
     return InlineKeyboardMarkup([row1, row2, row3, _home_row()])
 
@@ -2818,8 +2822,9 @@ def topup_inline_keyboard() -> InlineKeyboardMarkup:
 def order_payment_keyboard(order_id: int, has_wallet_enough: bool) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if has_wallet_enough:
-        rows.append([InlineKeyboardButton("💳 پرداخت از موجودی کیف پول", callback_data=f"pay_wallet:{order_id}")])
-    rows.append([InlineKeyboardButton("🧾 ارسال عکس رسید کارت‌به‌کارت", callback_data=f"send_rec:{order_id}")])
+        rows.append([InlineKeyboardButton("💳 پرداخت از کیف پول", callback_data=f"pay_wallet:{order_id}")])
+    rows.append([InlineKeyboardButton("🧾 ارسال رسید کارت‌به‌کارت", callback_data=f"send_rec:{order_id}")])
+    rows.append(_home_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -2876,14 +2881,18 @@ async def show_plans_menu(
 ) -> None:
     plans = list_active_plans()
     if mode == "renew" and target_uid:
-        title = f"🔄 انتخاب پلن یا حجم دلخواه برای تمدید ({target_name or target_uid}):"
+        title = (f"🔄 <b>تمدید سرویس</b>\n"
+                 f"سرویس: {_esc(target_name or target_uid)}\n\n"
+                 "یکی از پلن‌ها یا حجم دلخواه رو انتخاب کن 👇")
     else:
-        title = f"🛒 پلن آماده یا حجم دلخواه (نامحدود زمانی/کاربر) را انتخاب کنید:"
+        title = ("🛒 <b>خرید سرویس</b>\n"
+                 "پلن آماده یا حجم دلخواه رو انتخاب کن 👇\n"
+                 "<i>همه‌ی سرویس‌ها زمان و کاربر نامحدود دارن.</i>")
     kb = plans_inline_keyboard(context, plans, mode=mode, target_uid=target_uid)
     if update.callback_query and update.callback_query.message:
-        await update.callback_query.message.reply_text(title, reply_markup=kb)
+        await update.callback_query.message.reply_text(title, reply_markup=kb, parse_mode=ParseMode.HTML)
     elif update.message:
-        await update.message.reply_text(title, reply_markup=kb)
+        await update.message.reply_text(title, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 
 async def show_wallet_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2893,8 +2902,9 @@ async def show_wallet_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     ensure_user(user.id, user.username or "", _user_display_name(user))
     bal = get_wallet_balance(user.id)
     txt = (
-        f"💰 موجودی فعلی کیف پول شما: <b>{bal:,} تومان</b>\n\n"
-        "برای افزایش موجودی، یکی از مبالغ زیر را انتخاب کنید یا مبلغ دلخواه بفرستید:"
+        "💰 <b>کیف پول</b>\n"
+        f"موجودی فعلی: <b>{bal:,} تومان</b>\n\n"
+        "➕ برای افزایش موجودی یکی از مبالغ زیر رو انتخاب کن یا مبلغ دلخواه بفرست:"
     )
     if update.message:
         await update.message.reply_text(txt, reply_markup=topup_inline_keyboard(), parse_mode=ParseMode.HTML)
@@ -2907,12 +2917,12 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     services = list_user_services(user.id)
     if not services:
         if update.message:
-            await update.message.reply_text("📭 شما هنوز سرویس فعالی در ربات ثبت نکرده‌اید.")
+            await update.message.reply_text("📭 هنوز سرویسی توی ربات نداری.\nاز «🛒 خرید سرویس» شروع کن.")
         return
 
     shown = services[:10]
     usages = await asyncio.gather(*(fetch_service_usage(str(s["panel_uid"])) for s in shown))
-    lines = ["📱 <b>سرویس‌های ثبت‌شده شما:</b>\n"]
+    lines = ["📱 <b>سرویس‌های من</b>\n"]
     buttons: list[list[InlineKeyboardButton]] = []
     for idx, (s, usage) in enumerate(zip(shown, usages), start=1):
         lines.append(f"{idx}. <b>{_esc(s['service_name'])}</b>")
@@ -2955,7 +2965,7 @@ async def show_renew_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     buttons.append(_home_row())
     await update.message.reply_text(
-        "یکی از سرویس‌های زیر را برای تمدید انتخاب کنید:",
+        "🔄 سرویسی که می‌خوای تمدید کنی رو انتخاب کن 👇",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
@@ -2979,9 +2989,9 @@ async def _send_order_summary(
     resolved_uid = resolve_user_service_uid(user_id, target_uid) if mode == "renew" else ""
     if mode == "renew" and not resolved_uid:
         if update.callback_query and update.callback_query.message:
-            await update.callback_query.message.reply_text("شناسه سرویس برای تمدید پیدا نشد. لطفاً دوباره تلاش کنید.")
+            await update.callback_query.message.reply_text("⚠️ سرویس برای تمدید پیدا نشد.\nلطفاً دوباره از «🔄 تمدید سرویس» شروع کن.")
         elif update.message:
-            await update.message.reply_text("شناسه سرویس برای تمدید پیدا نشد. لطفاً دوباره تلاش کنید.")
+            await update.message.reply_text("⚠️ سرویس برای تمدید پیدا نشد.\nلطفاً دوباره از «🔄 تمدید سرویس» شروع کن.")
         return
 
     disc = price_with_discount(user_id, _to_non_neg_int(plan_data["price"], 0))
@@ -3010,15 +3020,19 @@ async def _send_order_summary(
     if disc["dropped"]:
         disc_txt += f"ℹ️ {_esc(disc['dropped'])}\n"
     txt = (
-        f"🧾 سفارش شماره <b>#{order_id}</b> ایجاد شد.\n\n"
-        f"📦 سرویس: {_esc(plan_data['name'])}\n"
-        f"💾 حجم: <b>{gb_val:,} گیگابایت</b>\n"
+        f"🧾 <b>پیش‌فاکتور سفارش #{order_id}</b>\n"
+        f"{SEP}\n"
+        f"📦 پلن: {_esc(plan_data['name'])}\n"
+        f"💾 حجم: <b>{gb_val:,} گیگ</b>\n"
         f"🕒 زمان: <b>{_format_time_limit(days_val)}</b>\n"
-        f"👥 محدودیت کاربر: <b>{_format_user_limit()}</b>\n"
+        f"👥 کاربر: <b>{_format_user_limit()}</b>\n"
+        f"{SEP}\n"
         f"{disc_txt}"
-        f"💵 مبلغ قابل پرداخت: <b>{amount:,} تومان</b>\n"
-        f"💰 موجودی کیف پول شما: <b>{wallet_bal:,} تومان</b>\n\n"
-        "روش پرداخت را انتخاب کنید یا <b>عکس رسید کارت‌به‌کارت</b> را همین‌جا ارسال نمایید:\n"
+        f"💵 قابل پرداخت: <b>{amount:,} تومان</b>\n"
+        f"💰 موجودی کیف پول: <b>{wallet_bal:,} تومان</b>\n"
+        f"{SEP}\n"
+        "👇 روش پرداخت رو انتخاب کن.\n"
+        "یا رسید کارت‌به‌کارت رو همین‌جا بفرست:\n"
         f"💳 شماره کارت: <code>{_esc(CARD_NUMBER)}</code>\n"
         f"👤 به نام: {_esc(CARD_HOLDER)}"
     )
@@ -3043,7 +3057,7 @@ async def begin_buy(
     plan = get_plan(plan_id)
     if not plan or int(plan.get("active", 1)) != 1:
         if update.callback_query and update.callback_query.message:
-            await update.callback_query.message.reply_text("این پلن در دسترس نیست.")
+            await update.callback_query.message.reply_text("⚠️ این پلن در حال حاضر در دسترس نیست.")
         return
     await _send_order_summary(update, context, user.id, plan, mode=mode, target_uid=target_uid)
 
@@ -3061,7 +3075,7 @@ async def begin_custom_gb_order(
         return
     if gb_amount <= 0:
         if update.callback_query and update.callback_query.message:
-            await update.callback_query.message.reply_text("لطفاً ابتدا حجم را با دکمه‌های عددی وارد کنید.")
+            await update.callback_query.message.reply_text("⚠️ اول حجم رو با دکمه‌های عددی وارد کن.")
         return
     custom_plan = {
         "id": 0,
@@ -3226,7 +3240,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         order = get_order(oid)
         if not order or _to_pos_int(order.get("user_id")) != user.id:
             _reset_user_flow(context)
-            await msg.reply_text("سفارش یافت نشد. لطفاً دوباره از منوی خرید اقدام کنید.")
+            await msg.reply_text("⚠️ سفارش پیدا نشد. لطفاً دوباره از منوی خرید اقدام کنید.")
             return
         if order["status"] not in ("awaiting_receipt", "pending_review"):
             _reset_user_flow(context)
@@ -3250,7 +3264,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     if state == "entering_custom_gb":
-        await msg.reply_text("ابتدا حجم موردنظر را تایید کنید تا سفارش ایجاد شود و سپس رسید بفرستید.")
+        await msg.reply_text("اول حجم رو تأیید کن تا سفارش ساخته بشه، بعد رسید رو بفرست.")
         return
 
     await msg.reply_text(
@@ -3293,14 +3307,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if text == GIFT_CARD_BUTTON and _gift_visible(user.id):
         _reset_user_flow(context)
         context.user_data["state"] = "waiting_gift_code"
-        await msg.reply_text("🎁 کد کارت هدیه را بفرستید. برای لغو /cancel بزنید.")
+        await msg.reply_text("🎁 کد کارت هدیه‌ت رو بفرست.\nبرای لغو /cancel بزن.")
         return
 
     if state == "waiting_custom_topup":
         digits = text.translate(_DIGIT_MAP).replace(",", "").replace("٬", "").replace(" ", "")
         amount = _to_pos_int(digits)
         if amount is None:
-            await msg.reply_text("لطفاً مبلغ را به صورت عدد مثبت (تومان) وارد کنید یا /cancel بزنید.")
+            await msg.reply_text("⚠️ مبلغ رو به صورت عدد مثبت (تومان) بفرست.\nبرای لغو /cancel بزن.")
             return
         await start_topup_flow(update, context, amount)
         return
@@ -3369,7 +3383,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if text == "☎️ پشتیبانی":
         _reset_user_flow(context)
         await msg.reply_text(
-            f"☎️ برای ارتباط با پشتیبانی پیام دهید: {_esc(SUPPORT_USERNAME)}",
+            f"☎️ <b>پشتیبانی</b>\nبرای ارتباط با ما، به این آیدی پیام بده:\n{_esc(SUPPORT_USERNAME)}",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -3380,7 +3394,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     _reset_user_flow(context)
-    await msg.reply_text("لطفاً یکی از گزینه‌های منو را انتخاب کنید.", reply_markup=main_reply_keyboard(update))
+    await msg.reply_text("👇 یکی از گزینه‌های منوی پایین رو انتخاب کن.", reply_markup=main_reply_keyboard(update))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3408,7 +3422,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await _sticker_before(context.bot, update.effective_chat.id if update.effective_chat else 0)
     await update.message.reply_text(
-        f"سلام {_esc(_user_display_name(user))} جان 👋\nبه ربات خودت خوش اومدی 🌊\nاز منوی پایین یه گزینه انتخاب کن 👇",
+        f"👋 <b>سلام {_esc(_user_display_name(user))} جان!</b>\n\n"
+        "🌊 به Mahi Cloud خوش اومدی.\n"
+        "👇 از منوی پایین یکی از گزینه‌ها رو انتخاب کن.",
         reply_markup=main_reply_keyboard(update),
         parse_mode=ParseMode.HTML,
     )
@@ -3418,7 +3434,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     txt = (
-        "📖 <b>راهنمای استفاده از ربات:</b>\n"
+        "📖 <b>راهنما</b>\n\n"
         f"• از دکمه «🛒 خرید سرویس» می‌توانید حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان نامحدود و بدون محدودیت کاربر) یا پلن آماده انتخاب کنید.\n"
         "• می‌توانید از موجودی کیف پول پرداخت کنید یا عکس رسید کارت‌به‌کارت بفرستید.\n"
         "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
@@ -3436,7 +3452,7 @@ async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _reset_user_flow(context)
     if update.message:
-        await update.message.reply_text("عملیات جاری لغو شد.", reply_markup=main_reply_keyboard(update))
+        await update.message.reply_text("✅ عملیات لغو شد.", reply_markup=main_reply_keyboard(update))
 
 
 async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3806,7 +3822,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if await is_channel_member(context.bot, user_id):
             await context.bot.send_message(
                 chat_id=q.message.chat_id,
-                text="✅ عضویت شما تأیید شد. حالا می‌توانید از ربات استفاده کنید.",
+                text="✅ عضویتت تأیید شد.\nحالا می‌تونی از ربات استفاده کنی 🎉",
                 reply_markup=main_reply_keyboard(update),
             )
         else:
@@ -3828,7 +3844,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if full_uid:
                 await open_custom_gb_keypad(update, context, mode="renew", target_uid=full_uid)
             else:
-                await q.message.reply_text("این دکمه منقضی شده است. لطفاً دوباره از «🔄 تمدید سرویس» اقدام کنید.")
+                await q.message.reply_text("⌛ این دکمه منقضی شده.\nلطفاً دوباره از «🔄 تمدید سرویس» شروع کن.")
         return
 
     if data.startswith("gb_d:"):
@@ -3934,7 +3950,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if full_uid:
                 await show_plans_menu(update, context, mode="renew", target_uid=full_uid, target_name=full_uid)
             else:
-                await q.message.reply_text("این دکمه منقضی شده است. لطفاً دوباره از «🔄 تمدید سرویس» اقدام کنید.")
+                await q.message.reply_text("⌛ این دکمه منقضی شده.\nلطفاً دوباره از «🔄 تمدید سرویس» شروع کن.")
         return
 
     if data.startswith("rnp:"):
@@ -3945,7 +3961,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if pid is not None and puid:
                 await begin_buy(update, context, pid, mode="renew", target_uid=puid)
             else:
-                await q.message.reply_text("این دکمه منقضی شده است. لطفاً دوباره از «🔄 تمدید سرویس» اقدام کنید.")
+                await q.message.reply_text("⌛ این دکمه منقضی شده.\nلطفاً دوباره از «🔄 تمدید سرویس» شروع کن.")
         return
 
     if data.startswith("topup:"):
@@ -3968,7 +3984,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         order = get_order(order_id)
         if not order or _to_pos_int(order.get("user_id")) != user_id:
-            await q.message.reply_text("سفارش یافت نشد.")
+            await q.message.reply_text("⚠️ سفارش پیدا نشد.")
             return
         if order["status"] not in ("awaiting_receipt", "pending_review"):
             await q.message.reply_text("این سفارش قبلاً تعیین وضعیت شده است.")
@@ -3987,21 +4003,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if order_id is None:
             return
         if order_id in _WALLET_PAYING:
-            await q.message.reply_text("⏳ پرداخت این سفارش در حال انجام است.")
+            await q.message.reply_text("⏳ پرداخت این سفارش در حال انجامه، چند لحظه صبر کن.")
             return
         _WALLET_PAYING.add(order_id)
         try:
             order = get_order(order_id)
             if not order or _to_pos_int(order.get("user_id")) != user_id:
-                await q.message.reply_text("سفارش یافت نشد.")
+                await q.message.reply_text("⚠️ سفارش پیدا نشد.")
                 return
             if order["status"] not in ("awaiting_receipt", "pending_review"):
-                await q.message.reply_text("این سفارش قابل پرداخت از کیف پول نیست.")
+                await q.message.reply_text("⚠️ این سفارش با کیف پول قابل پرداخت نیست.")
                 return
 
             amt = _to_non_neg_int(order["amount"], 0)
             if amt <= 0 or not adjust_wallet_balance(user_id, -amt):
-                await q.message.reply_text("موجودی کیف پول شما کافی نیست.")
+                await q.message.reply_text("⚠️ موجودی کیف پولت کافی نیست.\nاول کیف پول رو شارژ کن.")
                 return
 
             try:
@@ -4012,7 +4028,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
             if ok:
                 _reset_user_flow(context)
-                await q.message.reply_text("✅ پرداخت از کیف پول انجام شد و سرویس شما فعال گردید.")
+                await q.message.reply_text("✅ پرداخت از کیف پول انجام شد و سرویس شما فعال شد.")
             else:
                 if not adjust_wallet_balance(user_id, amt):
                     log.error("CRITICAL: Failed to refund %s to user %s", amt, user_id)
