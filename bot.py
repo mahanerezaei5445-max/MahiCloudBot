@@ -44,6 +44,22 @@ logging.basicConfig(
 # ---------------------------- رنگ دکمه‌های شیشه‌ای ----------------------------
 # تلگرام برای دکمه‌های شیشه‌ای فیلد style قبول می‌کنه: primary (آبی)، success (سبز)، danger (قرمز).
 BUTTON_COLORS_ON = os.getenv("BUTTON_COLORS", "1").strip() not in ("0", "false", "no")
+
+
+def _load_button_icons() -> dict[str, str]:
+    # JSON مثل {"cat:lite": "5123456789012345678"}: شناسه‌ی ایموجی سفارشی برای دکمه‌ی شیشه‌ای
+    raw = os.getenv("BUTTON_ICONS", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception:
+        log.warning("BUTTON_ICONS is not valid JSON; ignored")
+        return {}
+
+
+BUTTON_ICONS = _load_button_icons()
 _DANGER_WORDS = ("❌", "🚫", "لغو", "حذف", "پاک")
 _PRIMARY_WORDS = ("کیف پول", "🏠", "◀️", "بازگشت", "🔙")
 _SUCCESS_WORDS = ("✅", "تایید", "پرداخت", "خرید", "🛒", "تمدید", "🔄", "🎁", "🆓", "🎲", "🏷", "👥", "💵", "➕")
@@ -73,10 +89,15 @@ def _button_style(text: str, callback: str = "") -> str | None:
 if isinstance(_TGInlineKeyboardButton, type):
     class InlineKeyboardButton(_TGInlineKeyboardButton):  # type: ignore[misc]
         def __init__(self, text: str, *args: Any, **kwargs: Any) -> None:
-            style = _button_style(str(text), str(kwargs.get("callback_data") or "")) if BUTTON_COLORS_ON else None
-            if style:
+            cb = str(kwargs.get("callback_data") or "")
+            style = _button_style(str(text), cb) if BUTTON_COLORS_ON else None
+            icon = BUTTON_ICONS.get(cb) if cb else None
+            if style or icon:
                 api = dict(kwargs.get("api_kwargs") or {})
-                api.setdefault("style", style)
+                if style:
+                    api.setdefault("style", style)
+                if icon:
+                    api.setdefault("icon_custom_emoji_id", icon)
                 kwargs["api_kwargs"] = api
             super().__init__(text, *args, **kwargs)
 else:  # حالت تست با کتابخانه‌ی ساختگی
@@ -2853,6 +2874,33 @@ async def quiz_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data
 
 
 # ---------------------------- مدیریت کد تخفیف (ادمین) ----------------------------
+async def emoji_id_capture(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # فقط ادمین: ایموجی سفارشی بفرسته، شناسه‌ها رو جواب می‌ده
+    msg = update.message
+    user = update.effective_user
+    if not msg or not user or not is_admin(user.id):
+        return
+    ents = [e for e in (msg.entities or []) if e.type == "custom_emoji"]
+    if not ents:
+        return
+    lines = ["🆔 <b>شناسه‌ی ایموجی‌های سفارشی</b>"]
+    for e in ents:
+        char = (msg.text or "")[e.offset:e.offset + e.length]
+        lines.append(f"{_esc(char)} → <code>{_esc(str(e.custom_emoji_id))}</code>")
+    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def emojiid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    await update.message.reply_text(
+        "ایموجی سفارشی رو همین‌جا بفرست تا شناسه‌اش رو بگیری.\n"
+        "بعد شناسه‌ها رو در BUTTON_ICONS به‌صورت JSON بذار، مثل:\n"
+        '<code>{"cat:lite": "شناسه"}</code>',
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def plancat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.message
@@ -3025,6 +3073,24 @@ PLAN_CATEGORIES: list[tuple[str, str, str]] = [
     ("lite", "⚡ Lite", "پلن اقتصادی برای استفاده‌ی روزمره."),
 ]
 PLAN_CATEGORY_KEYS = {k for k, _, _ in PLAN_CATEGORIES}
+# ویژگی‌های هر دسته (هر خط یک تیک). متن‌ها رو اینجا عوض کن.
+PLAN_CATEGORY_FEATURES: dict[str, list[str]] = {
+    "limitless": ["حجم بالا برای مصرف سنگین", "مناسب بازی، دانلود و کار روزانه", "انتخاب لوکیشن‌های متنوع"],
+    "premium": ["اتصال پایدار و مناسب بازی", "مناسب هوش مصنوعی و امور روزمره", "انتخاب لوکیشن‌های متنوع"],
+    "lite": ["اقتصادی و مناسب استفاده‌ی روزمره", "پایدار برای پیام‌رسان و مرور"],
+}
+
+
+def _category_block(key: str, title: str, desc: str) -> str:
+    feats = PLAN_CATEGORY_FEATURES.get(key, [])
+    lines = [f"<b>{_esc(title)}</b>", f"<i>{_esc(desc)}</i>"]
+    lines += [f"✔️ {_esc(f)}" for f in feats]
+    return "\n".join(lines)
+
+
+def categories_menu_text() -> str:
+    blocks = [_category_block(k, t, d) for k, t, d, _count in categories_with_plans()]
+    return f"🛒 <b>خرید سرویس</b>\n{SEP}\n" + f"\n\n".join(blocks) + "\n\n👇 یکی از دسته‌ها رو انتخاب کن"
 
 
 def list_active_plans_by_category(category: str) -> list[dict[str, Any]]:
@@ -3175,11 +3241,7 @@ async def show_plans_menu(
 ) -> None:
     if mode != "renew" or not target_uid:
         if categories_with_plans():
-            text = (
-                "🛒 <b>خرید سرویس</b>\n"
-                f"{SEP}\n"
-                "یکی از دسته‌ها رو انتخاب کن 👇"
-            )
+            text = categories_menu_text()
             kb = categories_inline_keyboard()
             if update.callback_query and update.callback_query.message:
                 await update.callback_query.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -4268,7 +4330,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not info or not plans_here:
             await q.message.reply_text("⚠️ فعلاً پلنی توی این دسته نیست.")
             return
-        text = f"<b>{info[1]}</b>\n{SEP}\n{info[2]}\n\nپلن مورد نظرت رو انتخاب کن 👇"
+        text = f"{_category_block(key, info[1], info[2])}\n{SEP}\nپلن مورد نظرت رو انتخاب کن 👇"
         await q.message.reply_text(text, reply_markup=category_plans_keyboard(key), parse_mode=ParseMode.HTML)
         return
 
@@ -4527,6 +4589,8 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Sticker.ALL, sticker_capture))
     app.add_handler(CommandHandler("discount", discount_cmd))
     app.add_handler(CommandHandler("plancat", plancat_cmd))
+    app.add_handler(CommandHandler("emojiid", emojiid_cmd))
+    app.add_handler(MessageHandler(filters.Entity("custom_emoji"), emoji_id_capture), group=-3)
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
