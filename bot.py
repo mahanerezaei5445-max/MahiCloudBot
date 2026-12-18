@@ -448,6 +448,10 @@ def _migrate_db() -> None:
             if "svc" not in cols:
                 conn.execute("ALTER TABLE orders ADD COLUMN svc TEXT NOT NULL DEFAULT 'vpn'")
                 conn.commit()
+            pcols = {r[1] for r in conn.execute("PRAGMA table_info(plans)").fetchall()}
+            if "category" not in pcols:
+                conn.execute("ALTER TABLE plans ADD COLUMN category TEXT NOT NULL DEFAULT 'lite'")
+                conn.commit()
         finally:
             conn.close()
 
@@ -2595,12 +2599,12 @@ async def show_tier_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 QUIZ_USAGE: dict[str, tuple[str, int]] = {
     "l": ("🌐 پیام‌رسان و مرور سبک", 10),
     "v": ("📺 یوتیوب و تماشای ویدیو", 40),
-    "h": ("🎮 بازی، دانلود و مصرف سنگین", 120),
+    "h": ("🎮 بازی و دانلود سنگین", 120),
 }
 QUIZ_DEVICES: dict[str, tuple[str, float]] = {
-    "1": ("۱ دستگاه", 1.0),
-    "2": ("۲ تا ۳ دستگاه", 1.5),
-    "4": ("۴ دستگاه یا بیشتر", 2.0),
+    "1": ("📱 ۱ دستگاه", 1.0),
+    "2": ("💻 ۲ تا ۳ دستگاه", 1.5),
+    "4": ("🖥 ۴ دستگاه یا بیشتر", 2.0),
 }
 
 
@@ -2621,8 +2625,12 @@ async def quiz_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data
         rows = [[InlineKeyboardButton(label, callback_data=f"quiz:u:{key}")] for key, (label, _) in QUIZ_USAGE.items()]
         rows.append(_home_row())
         await q.message.reply_text(
-            "۱ از ۲: بیشتر از اینترنت برای چی استفاده می‌کنی؟",
+            "🤔 <b>کدوم پلن برای من مناسبه؟</b>\n"
+            f"{SEP}\n"
+            "<b>مرحله ۱ از ۲</b>\n"
+            "بیشتر از اینترنت برای چی استفاده می‌کنی؟ 👇",
             reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode=ParseMode.HTML,
         )
         return
     if len(parts) == 3 and parts[1] == "u" and parts[2] in QUIZ_USAGE:
@@ -2630,10 +2638,15 @@ async def quiz_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data
             [InlineKeyboardButton(label, callback_data=f"quiz:r:{parts[2]}:{key}")]
             for key, (label, _) in QUIZ_DEVICES.items()
         ]
+        rows.append([InlineKeyboardButton("◀️ مرحله‌ی قبل", callback_data="quiz:start")])
         rows.append(_home_row())
         await q.message.reply_text(
-            "۲ از ۲: چند دستگاه قراره وصل بشه؟",
+            "🤔 <b>کدوم پلن برای من مناسبه؟</b>\n"
+            f"{SEP}\n"
+            "<b>مرحله ۲ از ۲</b>\n"
+            "چند دستگاه قراره وصل بشه؟ 👇",
             reply_markup=InlineKeyboardMarkup(rows),
+            parse_mode=ParseMode.HTML,
         )
         return
     if len(parts) == 4 and parts[1] == "r" and parts[2] in QUIZ_USAGE and parts[3] in QUIZ_DEVICES:
@@ -2644,15 +2657,18 @@ async def quiz_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data
             return
         plan_id = _to_non_neg_int(plan.get("id"), 0)
         text = (
-            "🤖 با توجه به جواب‌هات، این پلن رو پیشنهاد می‌کنم:\n\n"
-            f"📦 <b>{_esc(plan['name'])}</b>\n"
-            f"💾 حجم: {_to_non_neg_int(plan.get('gb'), 0):,} گیگ\n"
-            f"💰 قیمت: {_to_non_neg_int(plan.get('price'), 0):,} تومان\n\n"
-            f"حجم تقریبی مورد نیازت: حدود {int(target):,} گیگ."
+            "🎯 <b>پیشنهاد ما برای تو</b>\n"
+            f"{SEP}\n"
+            f"📦 پلن: <b>{_esc(plan['name'])}</b>\n"
+            f"💾 حجم: <b>{_to_non_neg_int(plan.get('gb'), 0):,} گیگ</b>\n"
+            f"💰 قیمت: <b>{_to_non_neg_int(plan.get('price'), 0):,} تومان</b>\n"
+            f"{SEP}\n"
+            f"📊 حجم تقریبی مورد نیازت: حدود {int(target):,} گیگ"
         )
         rows = [
             [InlineKeyboardButton("🛒 خرید همین پلن", callback_data=f"buy:{plan_id}")],
             [InlineKeyboardButton("🔁 دوباره بسنجم", callback_data="quiz:start")],
+            [InlineKeyboardButton("◀️ همه‌ی دسته‌ها", callback_data="cat:back")],
             _home_row(),
         ]
         await q.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
@@ -2660,6 +2676,46 @@ async def quiz_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data
 
 
 # ---------------------------- مدیریت کد تخفیف (ادمین) ----------------------------
+async def plancat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg or not is_admin(user.id):
+        return
+    parts = (msg.text or "").split()[1:]
+    usage = "استفاده:\n/plancat list\n/plancat ID limitless|premium|lite"
+    if not parts:
+        await msg.reply_text(usage)
+        return
+    if parts[0].lower() == "list":
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                rows = conn.execute("SELECT id, name, gb, price, category, active FROM plans ORDER BY category, price").fetchall()
+            finally:
+                conn.close()
+        if not rows:
+            await msg.reply_text("هیچ پلنی ثبت نشده.")
+            return
+        lines = [f"{r['id']} | {_esc(r['name'])} | {r['gb']} گیگ | {r['price']:,} | {r['category']} | {'فعال' if r['active'] else 'غیرفعال'}" for r in rows]
+        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+    if len(parts) >= 2:
+        plan_id = _to_pos_int(parts[0].translate(_DIGIT_MAP))
+        cat = parts[1].lower()
+        if plan_id and cat in PLAN_CATEGORY_KEYS:
+            with _DB_LOCK:
+                conn = _connect()
+                try:
+                    cur = conn.execute("UPDATE plans SET category = ? WHERE id = ?", (cat, plan_id))
+                    conn.commit()
+                    changed = cur.rowcount
+                finally:
+                    conn.close()
+            await msg.reply_text("✅ دسته‌ی پلن ثبت شد." if changed else "پلنی با این شناسه پیدا نشد.")
+            return
+    await msg.reply_text(usage)
+
+
 async def discount_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.message
@@ -2776,6 +2832,59 @@ async def show_tutorial_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+# ---------------------------- دسته‌های پلن ----------------------------
+# ترتیب نمایش: Limitless ← Premium ← Lite. توضیح‌ها رو می‌تونی همین‌جا عوض کنی.
+PLAN_CATEGORIES: list[tuple[str, str, str]] = [
+    ("limitless", "♾ Limitless", "پلن‌های حجم بالا برای کاربرهایی که حجم زیاد لازم دارن."),
+    ("premium", "💎 Premium", "پلن‌های حرفه‌ای با امکانات بیشتر و کیفیت بالاتر."),
+    ("lite", "⚡ Lite", "پلن اقتصادی برای استفاده‌ی روزمره."),
+]
+PLAN_CATEGORY_KEYS = {k for k, _, _ in PLAN_CATEGORIES}
+
+
+def list_active_plans_by_category(category: str) -> list[dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM plans WHERE active = 1 AND category = ? ORDER BY price ASC, id ASC",
+                (category,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def categories_with_plans() -> list[tuple[str, str, str, int]]:
+    out = []
+    for key, title, desc in PLAN_CATEGORIES:
+        count = len(list_active_plans_by_category(key))
+        if count:
+            out.append((key, title, desc, count))
+    return out
+
+
+def categories_inline_keyboard() -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for key, title, _desc, count in categories_with_plans():
+        rows.append([InlineKeyboardButton(f"{title} ({count} پلن)", callback_data=f"cat:{key}")])
+    rows.append([InlineKeyboardButton("🧩 حجم دلخواه", callback_data="gb_start:new")])
+    rows.append([InlineKeyboardButton("🤔 کدوم پلن برای من مناسبه؟", callback_data="quiz:start")])
+    rows.append(_home_row())
+    return InlineKeyboardMarkup(rows)
+
+
+def category_plans_keyboard(category: str) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for p in list_active_plans_by_category(category):
+        pid = _to_non_neg_int(p.get("id"), 0)
+        price_val = _to_non_neg_int(p.get("price"), 0)
+        rows.append([InlineKeyboardButton(f"📦 {p['name']} | {price_val:,} تومان", callback_data=f"buy:{pid}")])
+    rows.append([InlineKeyboardButton("◀️ همه‌ی دسته‌ها", callback_data="cat:back")])
+    rows.append(_home_row())
+    return InlineKeyboardMarkup(rows)
+
+
 HOME_NAV_CALLBACK = "nav:home"
 
 
@@ -2879,6 +2988,19 @@ async def show_plans_menu(
     target_uid: str = "",
     target_name: str = "",
 ) -> None:
+    if mode != "renew" or not target_uid:
+        if categories_with_plans():
+            text = (
+                "🛒 <b>خرید سرویس</b>\n"
+                f"{SEP}\n"
+                "یکی از دسته‌ها رو انتخاب کن 👇"
+            )
+            kb = categories_inline_keyboard()
+            if update.callback_query and update.callback_query.message:
+                await update.callback_query.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            elif update.message:
+                await update.message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            return
     plans = list_active_plans()
     if mode == "renew" and target_uid:
         title = (f"🔄 <b>تمدید سرویس</b>\n"
@@ -3910,6 +4032,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    if data == "cat:back":
+        await show_plans_menu(update, context, mode="buy")
+        return
+
+    if data.startswith("cat:"):
+        key = data.split(":", 1)[1]
+        if key not in PLAN_CATEGORY_KEYS:
+            return
+        info = next((t for t in PLAN_CATEGORIES if t[0] == key), None)
+        plans_here = list_active_plans_by_category(key)
+        if not info or not plans_here:
+            await q.message.reply_text("⚠️ فعلاً پلنی توی این دسته نیست.")
+            return
+        text = f"<b>{info[1]}</b>\n{SEP}\n{info[2]}\n\nپلن مورد نظرت رو انتخاب کن 👇"
+        await q.message.reply_text(text, reply_markup=category_plans_keyboard(key), parse_mode=ParseMode.HTML)
+        return
+
     if data == "gb_back":
         mode = str(context.user_data.get("gb_mode") or "new")
         target_uid = str(context.user_data.get("gb_target_uid") or "")
@@ -4164,6 +4303,7 @@ def main() -> None:
     app.add_handler(CommandHandler("admin", lambda u, c: show_admin_panel(u, c)))
     app.add_handler(MessageHandler(filters.Sticker.ALL, sticker_capture))
     app.add_handler(CommandHandler("discount", discount_cmd))
+    app.add_handler(CommandHandler("plancat", plancat_cmd))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
