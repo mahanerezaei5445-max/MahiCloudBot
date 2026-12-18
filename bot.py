@@ -2661,6 +2661,14 @@ def user_total_spent(user_id: int) -> int:
             conn.close()
 
 
+def _tier_ladder_line() -> str:
+    """خط کوتاه نمایش سطح‌ها و درصد تخفیف، مثلاً: 🏅 برنز ۳٪ · نقره‌ای ۵٪ · طلایی ۱۰٪"""
+    if not DISCOUNT_TIERS:
+        return ""
+    parts = [f"{_esc(name)} {pct}٪" for name, _threshold, pct in DISCOUNT_TIERS]
+    return "🏅 تخفیف سطح: " + " · ".join(parts)
+
+
 def user_tier_info(user_id: int) -> dict[str, Any]:
     total = user_total_spent(user_id)
     current: tuple[str, int, int] | None = None
@@ -3337,7 +3345,8 @@ async def show_plans_menu(
         title = ("🛒 <b>خرید سرویس</b>\n"
                  f"{SEP}\n"
                  "پلن آماده یا حجم دلخواه رو انتخاب کن 👇\n"
-                 "<i>همه‌ی سرویس‌ها زمان و کاربر نامحدود دارن.</i>")
+                 "<i>همه‌ی سرویس‌ها زمان و کاربر نامحدود دارن.</i>\n"
+                 f"{_tier_ladder_line()}")
     kb = plans_inline_keyboard(context, plans, mode=mode, target_uid=target_uid)
     if update.callback_query and update.callback_query.message:
         await update.callback_query.message.reply_text(title, reply_markup=kb, parse_mode=ParseMode.HTML)
