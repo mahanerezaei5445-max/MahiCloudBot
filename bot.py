@@ -1,5 +1,7 @@
+import base64
 import asyncio
 import json
+import io
 import logging
 import math
 import random
@@ -60,6 +62,30 @@ def _load_button_icons() -> dict[str, str]:
 
 
 BUTTON_ICONS = _load_button_icons()
+
+
+def _load_emoji_map() -> dict[str, str]:
+    # JSON مثل {"check": "شناسه", "lite": "شناسه"}: برای ایموجی‌های سفارشی داخل متن پیام‌ها
+    raw = os.getenv("EMOJI_MAP", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception:
+        log.warning("EMOJI_MAP is not valid JSON; ignored")
+        return {}
+
+
+EMOJI_MAP = _load_emoji_map()
+
+
+def ce(name: str, fallback: str) -> str:
+    # ایموجی سفارشی اگه شناسه داشته باشه، وگرنه همون ایموجی معمولی
+    eid = EMOJI_MAP.get(name)
+    if eid:
+        return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+    return fallback
 _DANGER_WORDS = ("❌", "🚫", "لغو", "حذف", "پاک")
 _PRIMARY_WORDS = ("کیف پول", "🏠", "◀️", "بازگشت", "🔙")
 _SUCCESS_WORDS = ("✅", "تایید", "پرداخت", "خرید", "🛒", "تمدید", "🔄", "🎁", "🆓", "🎲", "🏷", "👥", "💵", "➕")
@@ -249,7 +275,11 @@ DISCOUNT_TIERS = _load_tiers()
 DISCOUNT_BUTTON = "🏷 کد تخفیف"
 TIER_BUTTON = "🏅 سطح و تخفیف من"
 QUIZ_CALLBACK_PREFIX = "quiz:"
-SEP = "┈" * 18  # جداکننده‌ی بخش‌های پیام
+SEP = "✦ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄ ✦"
+# بنر خوش‌آمدگویی (PNG، base64)
+WELCOME_BANNER_B64 = (
+    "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"
+)  # جداکننده‌ی بخش‌های پیام
 ACCOUNT_BUTTON = "👤 حساب کاربری"
 TUTORIAL_BUTTON = "📚 آموزش و اپلیکیشن‌ها"
 # لینک دانلود اپلیکیشن‌ها: JSON مثل [["V2rayNG","https://..."],["V2Box","https://..."]]
@@ -974,7 +1004,8 @@ async def show_referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     bot_username = (context.bot.username or "").strip()
     link = f"https://t.me/{bot_username}?start=ref_{user.id}"
     text = (
-        f"🎁 <b>دعوت دوستان</b>\n\n"
+        f"🎁 <b>دعوت دوستان</b>\n"
+        f"{SEP}\n"
         f"با هر {REF_BATCH:,} نفر که با لینک شما وارد ربات شوند، "
         f"{REF_GIFT_GB:,} گیگ هدیه می‌گیرید.\n\n"
         f"👥 دعوت‌های موفق: {total:,}\n"
@@ -1810,7 +1841,7 @@ async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # ------------------------------------------------------------------
 MAINT_USER_TEXT = "🔧 ربات در حال به‌روزرسانی است و تا حدود {m} دقیقه دیگه در دسترس قرار می‌گیرد. لطفاً کمی صبر کنید 🙏"
 MAINT_CHANNEL_TEXT = "🔧 ربات برای به‌روزرسانی موقتاً از دسترس خارج می‌شود.\nتا {m} دقیقه دیگه در دسترس قرار می‌گیرد 🙏\nممنون از صبر شما عزیزان 🌊"
-MAINT_BACK_TEXT = "✅ به‌روزرسانی ربات تموم شد و دوباره در دسترس است. ممنون از صبوری‌تون 🙏"
+MAINT_BACK_TEXT = "✅ ربات دوباره در دسترس است\nبه‌روزرسانی تموم شد. ممنون از صبرتون 🙏"
 MAINT_RESTART_TEXT = "🔧 ربات در حال به‌روزرسانی است و به‌زودی دوباره برمی‌گرده."
 
 
@@ -2199,7 +2230,8 @@ async def show_free_sub_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(
         "🎁 <b>اشتراک رایگان</b>\n"
         f"{SEP}\n"
-        "یکی از گزینه‌ها رو انتخاب کن 👇",
+        "یکی از گزینه‌ها رو انتخاب کن 👇\n"
+        "<i>هر حساب فقط یک‌بار از تست رایگان استفاده می‌کند.</i>",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(rows),
     )
@@ -2212,7 +2244,7 @@ async def free_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     # وقتی کاربر چند بار دکمه رو می‌زنه، فقط یک ساخت انجام می‌شه و بقیه منتظر می‌مونن
     if user.id in _FREE_TEST_BUSY:
-        await msg.reply_text("⏳ تست رایگانت در حال ساخته شدنه.\nچند ثانیه دیگه صبر کن.")
+        await msg.reply_text("⏳ <b>تست رایگانت در حال ساخته شدنه</b>\nچند ثانیه دیگه صبر کن 🙏")
         return
     if not _claim_free_test(user.id):
         await msg.reply_text("🆓 تست رایگان قبلاً برای تو استفاده شده.\nبرای خرید سرویس، از «🛒 خرید سرویس» استفاده کن.")
@@ -2247,7 +2279,7 @@ async def _create_free_test(msg: Any, user: Any) -> None:
     if not ok:
         _release_free_test(user.id)
         log.error("free test failed for %s: %s", user.id, info)
-        await msg.reply_text("❌ ساخت تست رایگان انجام نشد.\nکمی بعد دوباره امتحان کن یا با پشتیبانی در تماس باش.")
+        await msg.reply_text("⚠️ <b>ساخت تست رایگان انجام نشد</b>\nکمی بعد دوباره امتحان کن یا با پشتیبانی در تماس باش.")
         return
 
     service_name = f"تست رایگان ({_volume_label(gb_used)} | {_format_time_limit(FREE_TEST_DAYS)})"
@@ -2363,7 +2395,7 @@ async def dice_game(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ok, panel_uid, link, info = await provision_or_renew_panel_service(order)
         if not ok:
             log.error("dice prize failed for %s: %s", user.id, info)
-            await msg.reply_text("❌ ساخت جایزه انجام نشد.\nکمی بعد دوباره امتحان کن یا با پشتیبانی در تماس باش.")
+            await msg.reply_text("⚠️ <b>ساخت جایزه انجام نشد</b>\nکمی بعد دوباره امتحان کن یا با پشتیبانی در تماس باش.")
             return
         _dice_set_play(user.id, won=True)
         service_name = f"جایزه‌ی تاس ({_volume_label(DICE_GB)} | {_format_time_limit(DICE_DAYS)})"
@@ -2462,7 +2494,7 @@ JOIN_PROMPT_TEXT = (
     "بعد از عضویت، دکمه‌ی «✅ عضو شدم» رو بزن."
 )
 NOT_YET_MEMBER_TEXT = (
-    "⚠️ هنوز عضو کانال نشدی.\nاول عضو شو و بعد دوباره «✅ عضو شدم» رو بزن."
+    "🔒 هنوز عضو کانال نشدی\nاول عضو شو، بعد دوباره «✅ عضو شدم» رو بزن."
 )
 
 
@@ -2609,9 +2641,9 @@ def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "
         "👥 کاربر: <b>نامحدود</b>\n"
         f"{SEP}\n"
         f"💵 مبلغ: <b>{amount_display}</b>\n"
-        f"💲 قیمت هر گیگ: <b>{price_per_gb(svc):,} تومان</b>\n"
+        f"🏷 هر گیگ: <b>{price_per_gb(svc):,} تومان</b>\n"
         f"{SEP}\n"
-        "👇 حجم موردنظرت رو با دکمه‌های زیر وارد کن."
+        "👇 حجمی که می‌خوای رو با دکمه‌های زیر انتخاب کن."
     )
 
 
@@ -2883,7 +2915,7 @@ async def emoji_id_capture(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     ents = [e for e in (msg.entities or []) if e.type == "custom_emoji"]
     if not ents:
         return
-    lines = ["🆔 <b>شناسه‌ی ایموجی‌های سفارشی</b>"]
+    lines = ["🆔 <b>شناسه‌ی ایموجی‌های سفارشی</b>", SEP]
     for e in ents:
         char = (msg.text or "")[e.offset:e.offset + e.length]
         lines.append(f"{_esc(char)} → <code>{_esc(str(e.custom_emoji_id))}</code>")
@@ -2899,6 +2931,54 @@ async def emojiid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         '<code>{"cat:lite": "شناسه"}</code>',
         parse_mode=ParseMode.HTML,
     )
+
+
+async def plannew_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # /plannew نام|گیگ|روز|قیمت|دسته  (دسته: limitless | premium | lite)
+    user = update.effective_user
+    msg = update.message
+    if not user or not msg or not is_admin(user.id):
+        return
+    usage = (
+        "استفاده:\n/plannew نام|گیگ|روز|قیمت|دسته\n"
+        "مثال:\n/plannew Premium 50|50|30|500000|premium\n"
+        "دسته: limitless | premium | lite"
+    )
+    raw = (msg.text or "").split(maxsplit=1)
+    if len(raw) < 2:
+        await msg.reply_text(usage)
+        return
+    fields = [x.strip() for x in raw[1].split("|")]
+    if len(fields) != 5:
+        await msg.reply_text(usage)
+        return
+    name, gb_s, days_s, price_s, cat = fields
+    cat = cat.lower()
+    if cat not in PLAN_CATEGORY_KEYS:
+        await msg.reply_text("❌ دسته باید یکی از limitless، premium یا lite باشد.")
+        return
+    try:
+        gb = int(gb_s.translate(_DIGIT_MAP).replace(",", ""))
+        days = int(days_s.translate(_DIGIT_MAP))
+        price = int(price_s.translate(_DIGIT_MAP).replace(",", ""))
+    except ValueError:
+        await msg.reply_text("❌ گیگ، روز و قیمت باید عدد باشند.")
+        return
+    if not name or gb <= 0 or days <= 0 or price < 0:
+        await msg.reply_text("❌ مقادیر معتبر نیستند.")
+        return
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "INSERT INTO plans (name, gb, days, price, active, category) VALUES (?, ?, ?, ?, 1, ?)",
+                (name, gb, days, price, cat),
+            )
+            conn.commit()
+            new_id = cur.lastrowid
+        finally:
+            conn.close()
+    await msg.reply_text(f"✅ پلن ساخته و فعال شد (شناسه {new_id}): {name} | {gb} گیگ | {days} روز | {price:,} تومان | {cat}")
 
 
 async def plancat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3019,13 +3099,12 @@ async def show_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     tier = user_tier_info(user.id)
     services = list_user_services(user.id)
     lines = [
-        "👤 <b>حساب کاربری</b>",
-        "",
+        "👤 <b>حساب من</b>",
         SEP,
-        f"🆔 شناسه‌ی شما: <code>{user.id}</code>",
-        f"💰 موجودی کیف پول: <b>{get_wallet_balance(user.id):,} تومان</b>",
-        f"📱 تعداد سرویس‌های فعال: <b>{len(services)}</b>",
-        f"🛍 مجموع خریدهای موفق: <b>{tier['total']:,} تومان</b>",
+        f"🆔 شناسه: <code>{user.id}</code>",
+        f"💰 موجودی: <b>{get_wallet_balance(user.id):,} تومان</b>",
+        f"📱 سرویس‌های فعال: <b>{len(services)}</b>",
+        f"🛍 مجموع خرید: <b>{tier['total']:,} تومان</b>",
         SEP,
     ]
     if tier["name"]:
@@ -3084,7 +3163,7 @@ PLAN_CATEGORY_FEATURES: dict[str, list[str]] = {
 def _category_block(key: str, title: str, desc: str) -> str:
     feats = PLAN_CATEGORY_FEATURES.get(key, [])
     lines = [f"<b>{_esc(title)}</b>", f"<i>{_esc(desc)}</i>"]
-    lines += [f"✔️ {_esc(f)}" for f in feats]
+    lines += [f"{ce('check', '✔️')} {_esc(f)}" for f in feats]
     return "\n".join(lines)
 
 
@@ -3252,6 +3331,7 @@ async def show_plans_menu(
     if mode == "renew" and target_uid:
         title = (f"🔄 <b>تمدید سرویس</b>\n"
                  f"سرویس: {_esc(target_name or target_uid)}\n\n"
+                 f"{SEP}\n"
                  "یکی از پلن‌ها یا حجم دلخواه رو انتخاب کن 👇")
     else:
         title = ("🛒 <b>خرید سرویس</b>\n"
@@ -3274,8 +3354,8 @@ async def show_wallet_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     txt = (
         "💰 <b>کیف پول</b>\n"
         f"{SEP}\n"
-        f"موجودی: <b>{bal:,} تومان</b>\n\n"
-        "برای افزایش موجودی، یکی از مبالغ زیر رو انتخاب کن یا مبلغ دلخواه بفرست 👇"
+        f"🏦 موجودی فعلی: <b>{bal:,} تومان</b>\n\n"
+        "برای شارژ، یکی از مبالغ زیر رو انتخاب کن یا مبلغ دلخواهت رو بفرست 👇"
     )
     if update.message:
         await update.message.reply_text(txt, reply_markup=topup_inline_keyboard(), parse_mode=ParseMode.HTML)
@@ -3293,7 +3373,7 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     shown = services[:10]
     usages = await asyncio.gather(*(fetch_service_usage(str(s["panel_uid"])) for s in shown))
-    lines = ["📱 <b>سرویس‌های من</b>\n"]
+    lines = ["📱 <b>سرویس‌های من</b>", SEP]
     buttons: list[list[InlineKeyboardButton]] = []
     for idx, (s, usage) in enumerate(zip(shown, usages), start=1):
         lines.append(f"{idx}. <b>{_esc(s['service_name'])}</b>")
@@ -3428,7 +3508,7 @@ async def begin_buy(
     plan = get_plan(plan_id)
     if not plan or int(plan.get("active", 1)) != 1:
         if update.callback_query and update.callback_query.message:
-            await update.callback_query.message.reply_text("⚠️ این پلن در حال حاضر در دسترس نیست.")
+            await update.callback_query.message.reply_text("⚠️ این پلن فعلاً در دسترس نیست. از منوی خرید گزینه‌ی دیگری انتخاب کن.")
         return
     await _send_order_summary(update, context, user.id, plan, mode=mode, target_uid=target_uid)
 
@@ -3611,7 +3691,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         order = get_order(oid)
         if not order or _to_pos_int(order.get("user_id")) != user.id:
             _reset_user_flow(context)
-            await msg.reply_text("⚠️ سفارش پیدا نشد. لطفاً دوباره از منوی خرید اقدام کنید.")
+            await msg.reply_text("⚠️ سفارش پیدا نشد. لطفاً دوباره از منوی خرید شروع کن.")
             return
         if order["status"] not in ("awaiting_receipt", "pending_review"):
             _reset_user_flow(context)
@@ -3685,7 +3765,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         digits = text.translate(_DIGIT_MAP).replace(",", "").replace("٬", "").replace(" ", "")
         amount = _to_pos_int(digits)
         if amount is None:
-            await msg.reply_text("⚠️ مبلغ رو به صورت عدد مثبت (تومان) بفرست.\nبرای لغو /cancel بزن.")
+            await msg.reply_text("⚠️ مبلغ رو به صورت عدد مثبت و به تومان بفرست.\nبرای انصراف /cancel بزن.")
             return
         await start_topup_flow(update, context, amount)
         return
@@ -3754,7 +3834,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if text == "☎️ پشتیبانی":
         _reset_user_flow(context)
         await msg.reply_text(
-            f"☎️ <b>پشتیبانی</b>\nبرای ارتباط با ما، به این آیدی پیام بده:\n{_esc(SUPPORT_USERNAME)}",
+            f"☎️ <b>پشتیبانی</b>\n{SEP}\n"
+            f"هر سوالی داشتی، به این آیدی پیام بده:\n<b>{_esc(SUPPORT_USERNAME)}</b>\n"
+            "<i>معمولاً در کمترین زمان پاسخ داده می‌شود.</i>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -3792,13 +3874,32 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(text, reply_markup=main_reply_keyboard(update))
         return
     await _sticker_before(context.bot, update.effective_chat.id if update.effective_chat else 0)
-    await update.message.reply_text(
-        f"👋 <b>سلام {_esc(_user_display_name(user))} جان!</b>\n\n"
-        "🌊 به Mahi Cloud خوش اومدی.\n"
-        "👇 از منوی پایین یکی از گزینه‌ها رو انتخاب کن.",
-        reply_markup=main_reply_keyboard(update),
-        parse_mode=ParseMode.HTML,
+    welcome = (
+        f"✨ <b>سلام {_esc(_user_display_name(user))}!</b>\n"
+        "خوش اومدی به <b>Mahi Cloud</b> 🌊\n\n"
+        "🛒 خرید  ·  🔄 تمدید  ·  📱 سرویس‌ها\n"
+        "💰 کیف پول  ·  🎁 اشتراک رایگان\n\n"
+        "چی می‌خوای امروز؟ 👇"
     )
+    sent_photo = False
+    try:
+        banner = io.BytesIO(base64.b64decode(WELCOME_BANNER_B64))
+        banner.name = "welcome.png"
+        await update.message.reply_photo(
+            photo=banner,
+            caption=welcome,
+            reply_markup=main_reply_keyboard(update),
+            parse_mode=ParseMode.HTML,
+        )
+        sent_photo = True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("welcome banner failed: %s", exc)
+    if not sent_photo:
+        await update.message.reply_text(
+            welcome,
+            reply_markup=main_reply_keyboard(update),
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3806,10 +3907,12 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not msg:
         return
     txt = (
-        "📖 <b>راهنما</b>\n\n"
-        f"• از دکمه «🛒 خرید سرویس» می‌توانید حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان نامحدود و بدون محدودیت کاربر) یا پلن آماده انتخاب کنید.\n"
-        "• می‌توانید از موجودی کیف پول پرداخت کنید یا عکس رسید کارت‌به‌کارت بفرستید.\n"
-        "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
+        "📖 <b>راهنمای سریع</b>\n"
+        f"{SEP}\n"
+        f"🛒 <b>خرید:</b> حجم دلخواه (هر گیگ {PRICE_PER_GB:,} تومان، زمان و کاربر نامحدود) یا پلن آماده.\n"
+        "💰 <b>پرداخت:</b> از موجودی کیف پول، یا کارت‌به‌کارت با ارسال عکس رسید.\n"
+        "🆓 <b>اشتراک رایگان:</b> تست رایگان، تاس و دعوت دوستان.\n"
+        "✖️ <b>لغو:</b> هر عملیات جاری با /cancel.\n"
         "• مدیران: /panel_test (تست اتصال و موجودی پنل)، /panel_get مسیر (خواندن یک آدرس پنل)."
     )
     await msg.reply_text(txt, parse_mode=ParseMode.HTML)
@@ -3824,7 +3927,7 @@ async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _reset_user_flow(context)
     if update.message:
-        await update.message.reply_text("✅ عملیات لغو شد.", reply_markup=main_reply_keyboard(update))
+        await update.message.reply_text("↩️ عملیات لغو شد. هر وقت خواستی از منوی پایین ادامه بده.", reply_markup=main_reply_keyboard(update))
 
 
 async def gift_create_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4589,6 +4692,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Sticker.ALL, sticker_capture))
     app.add_handler(CommandHandler("discount", discount_cmd))
     app.add_handler(CommandHandler("plancat", plancat_cmd))
+    app.add_handler(CommandHandler("plannew", plannew_cmd))
     app.add_handler(CommandHandler("emojiid", emojiid_cmd))
     app.add_handler(MessageHandler(filters.Entity("custom_emoji"), emoji_id_capture), group=-3)
 
