@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 from telegram import (
     BotCommand,
-    InlineKeyboardButton,
+    InlineKeyboardButton as _TGInlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
@@ -40,6 +40,48 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
+
+# ---------------------------- رنگ دکمه‌های شیشه‌ای ----------------------------
+# تلگرام برای دکمه‌های شیشه‌ای فیلد style قبول می‌کنه: primary (آبی)، success (سبز)، danger (قرمز).
+BUTTON_COLORS_ON = os.getenv("BUTTON_COLORS", "1").strip() not in ("0", "false", "no")
+_DANGER_WORDS = ("❌", "🚫", "لغو", "حذف", "پاک")
+_PRIMARY_WORDS = ("کیف پول", "🏠", "◀️", "بازگشت", "🔙")
+_SUCCESS_WORDS = ("✅", "تایید", "پرداخت", "خرید", "🛒", "تمدید", "🔄", "🎁", "🆓", "🎲", "🏷", "👥", "💵", "➕")
+
+
+def _button_style(text: str, callback: str = "") -> str | None:
+    # اول بر اساس نوع دکمه (کلید عددی، دسته، خرید)، بعد بر اساس متن
+    if callback.startswith("gb_clr"):
+        return "danger"
+    if callback.startswith("gb_ok"):
+        return "success"
+    if callback.startswith("gb_d:") or callback.startswith("gb_back"):
+        return "primary"
+    if callback.startswith("cat:"):
+        return "success" if callback == "cat:lite" else ("primary" if callback in ("cat:limitless", "cat:premium") else None)
+    if callback.startswith("buy:"):
+        return "success"
+    if any(w in text for w in _DANGER_WORDS):
+        return "danger"
+    if any(w in text for w in _PRIMARY_WORDS):
+        return "primary"
+    if any(w in text for w in _SUCCESS_WORDS):
+        return "success"
+    return None
+
+
+if isinstance(_TGInlineKeyboardButton, type):
+    class InlineKeyboardButton(_TGInlineKeyboardButton):  # type: ignore[misc]
+        def __init__(self, text: str, *args: Any, **kwargs: Any) -> None:
+            style = _button_style(str(text), str(kwargs.get("callback_data") or "")) if BUTTON_COLORS_ON else None
+            if style:
+                api = dict(kwargs.get("api_kwargs") or {})
+                api.setdefault("style", style)
+                kwargs["api_kwargs"] = api
+            super().__init__(text, *args, **kwargs)
+else:  # حالت تست با کتابخانه‌ی ساختگی
+    InlineKeyboardButton = _TGInlineKeyboardButton
+
 log = logging.getLogger("shop_bot")
 
 # ------------------------------------------------------------------
@@ -2488,12 +2530,6 @@ def main_reply_keyboard(update: Any = None) -> ReplyKeyboardMarkup:
         [KeyboardButton(FREE_SUB_BUTTON)],
         [KeyboardButton(ACCOUNT_BUTTON), KeyboardButton("☎️ پشتیبانی")],
     ]
-    last = [KeyboardButton("📖 راهنما")]
-    if REF_ENABLED:
-        last.append(KeyboardButton(REF_BUTTON_TEXT))
-    if _gift_visible(user_id):
-        last.append(KeyboardButton(GIFT_CARD_BUTTON))
-    rows.append(last)
     if is_admin(user_id):
         rows.append([KeyboardButton(ADMIN_PANEL_BUTTON)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
@@ -2948,7 +2984,14 @@ async def show_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         lines.append(f"🏅 سطح: <b>{_esc(tier['name'])}</b> ({tier['pct']}٪ تخفیف)")
     else:
         lines.append("🏅 سطح: هنوز سطحی ندارید")
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🏷 کد تخفیف دارم", callback_data="acc:discount")]])
+    rows = [[InlineKeyboardButton("🏷 کد تخفیف دارم", callback_data="acc:discount")]]
+    second = [InlineKeyboardButton("📖 راهنما", callback_data="acc:help")]
+    if _gift_visible(user.id):
+        second.append(InlineKeyboardButton("🎁 کارت هدیه", callback_data="acc:gift"))
+    rows.append(second)
+    if REF_ENABLED:
+        rows.append([InlineKeyboardButton("👥 دعوت دوستان", callback_data="acc:ref")])
+    markup = InlineKeyboardMarkup(rows)
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
@@ -3606,11 +3649,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await show_account(update, context)
         return
 
-    if text == TUTORIAL_BUTTON:
-        _reset_user_flow(context)
-        await show_tutorial_menu(update, context)
-        return
-
     if text == "🛒 خرید سرویس":
         _reset_user_flow(context)
         await show_plans_menu(update, context, mode="buy")
@@ -3699,15 +3737,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply_markup=main_reply_keyboard(update),
         parse_mode=ParseMode.HTML,
     )
-    await update.message.reply_text(
-        "📚 <b>آموزش و اپلیکیشن</b>\nاگه تازه‌کاری، از اینجا اپ و آموزش اتصال رو بگیر.",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📚 آموزش و اپلیکیشن‌ها", callback_data="inl:tut")]]),
-        parse_mode=ParseMode.HTML,
-    )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
+    msg = update.message or (update.callback_query.message if update.callback_query else None)
+    if not msg:
         return
     txt = (
         "📖 <b>راهنما</b>\n\n"
@@ -3716,7 +3750,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• برای لغو عملیات جاری دستور /cancel را ارسال کنید.\n"
         "• مدیران: /panel_test (تست اتصال و موجودی پنل)، /panel_get مسیر (خواندن یک آدرس پنل)."
     )
-    await update.message.reply_text(txt, parse_mode=ParseMode.HTML)
+    await msg.reply_text(txt, parse_mode=ParseMode.HTML)
 
 
 async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4076,10 +4110,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not data:
         return
 
-    if data == "inl:tut":
-        await show_tutorial_menu(update, context)
-        return
-
     if data == "free:test":
         _reset_user_flow(context)
         await free_test_cmd(update, context)
@@ -4181,6 +4211,26 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         target_uid = str(context.user_data.get("gb_target_uid") or "")
         svc = str(context.user_data.get("gb_svc") or "vpn")
         await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid, svc=svc)
+        return
+
+    if data == "acc:help":
+        await help_cmd(update, context)
+        return
+
+    if data == "acc:ref":
+        if REF_ENABLED:
+            _reset_user_flow(context)
+            await show_referral_menu(update, context)
+        return
+
+    if data == "acc:gift":
+        if _gift_visible(user_id):
+            _reset_user_flow(context)
+            context.user_data["state"] = "waiting_gift_code"
+            await context.bot.send_message(
+                chat_id=q.message.chat_id,
+                text="🎁 کد کارت هدیه‌ت رو بفرست.\nبرای لغو /cancel بزن.",
+            )
         return
 
     if data == "acc:discount":
