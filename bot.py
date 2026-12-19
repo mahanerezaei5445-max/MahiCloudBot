@@ -1418,11 +1418,14 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
     order_id = _to_pos_int(order.get("id")) or 0
     user_id = _to_pos_int(order.get("user_id")) or 0
     days = _to_non_neg_int(order.get("days"), 0)
-    gb = _to_gb_value(order.get("gb"), 1)
+    if _is_limitless_order(order):
+        gb = LIMITLESS_PANEL_VOLUME_GB
+    else:
+        gb = _to_gb_value(order.get("gb"), 1)
     mode = str(order.get("mode") or "new")
     target_uid = str(order.get("target_panel_uid") or "").strip()
 
-    if gb <= 0:
+    if gb <= 0 and not _is_limitless_order(order):
         return False, "", "", "حجم سفارش نامعتبر است."
 
     # ---------------- تمدید ----------------
@@ -2484,14 +2487,15 @@ async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: 
     plan_name = str(order.get("plan_name") or "سرویس")
     gb_val = _to_non_neg_int(order.get("gb"), 0)
     days_val = _to_non_neg_int(order.get("days"), 0)
-    service_name = f"{plan_name} ({gb_val}GB | {_format_time_limit(days_val)})"
+    vol_label = "نامحدود" if _is_limitless_order(order) else f"{gb_val}GB"
+    service_name = f"{plan_name} ({vol_label} | {_format_time_limit(days_val)})"
     if not complete_order(order_id, link, panel_uid, service_name, mode=mode):
         return False, "ثبت نهایی سفارش در دیتابیس انجام نشد."
 
     msg_lines = [
         "✅ <b>سرویس شما فعال شد!</b>",
         f"📦 پلن: {_esc(plan_name)}",
-        f"💾 حجم: {gb_val:,} گیگ",
+        f"💾 حجم: {'نامحدود' if _is_limitless_order(order) else f'{gb_val:,} گیگ'}",
         f"🕒 زمان: {_format_time_limit(days_val)}",
         f"👥 محدودیت کاربر: {_format_user_limit(_plan_category_by_id(_to_non_neg_int(order.get('plan_id'), 0)))}",
     ]
@@ -3183,6 +3187,12 @@ LIMITLESS_PRICE_30D = 420000  # قیمت ۳۰ روز برای ۱ کاربر
 LIMITLESS_STEP_DAYS = 30
 LIMITLESS_MAX_DAYS = 360
 LIMITLESS_MAX_USERS = 4
+# مقداری که برای حجم نامحدود به API پنل فرستاده می‌شود (باید با پشتیبانی nyxcraft تعیین شود)
+LIMITLESS_PANEL_VOLUME_GB = _env_int("LIMITLESS_PANEL_VOLUME_GB", 0)
+
+
+def _is_limitless_order(order: dict[str, Any]) -> bool:
+    return str(order.get("plan_name") or "").startswith("Limitless")
 
 
 def _limitless_users(context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -3209,7 +3219,7 @@ def limitless_text(days: int, users: int = 1) -> str:
     return (
         f"♾ <b>Limitless</b>\n"
         f"{SEP}\n"
-        f"💾 حجم: <b>{LIMITLESS_GB * users:,} گیگ</b> (سقف هر کاربر {LIMITLESS_GB:,} گیگ)\n"
+        "💾 حجم: <b>نامحدود</b>\n"
         f"🕒 زمان: <b>{days} روز</b>\n"
         f"👥 محدودیت کاربر: <b>{users} کاربر</b>\n"
         f"{SEP}\n"
@@ -4542,7 +4552,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 "id": 0,
                 "name": f"Limitless {users} کاربر {days} روزه",
                 "days": days,
-                "gb": LIMITLESS_GB * users,
+                "gb": 0,
                 "price": _limitless_price(days, users),
             }
             await _send_order_summary(update, context, user_id, custom_plan, mode="new", target_uid="", svc="vpn")
