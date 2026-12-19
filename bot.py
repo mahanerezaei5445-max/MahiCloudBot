@@ -160,12 +160,16 @@ ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
 # قیمت هر گیگ به تفکیک دسته: دکمه‌ی Premium و Lite کیپد را با این قیمت باز می‌کنند
 CATEGORY_GB_PRICES: dict[str, int] = {"lite": 5000, "premium": 8000}
-try:
-    _cgp = json.loads(os.getenv("CATEGORY_GB_PRICES", "") or "{}")
-    if isinstance(_cgp, dict):
-        CATEGORY_GB_PRICES = {str(k): int(v) for k, v in _cgp.items() if int(v) > 0}
-except (ValueError, TypeError):
-    log.warning("CATEGORY_GB_PRICES is not valid JSON; using defaults")
+_cgp_raw = (os.getenv("CATEGORY_GB_PRICES", "") or "").strip()
+if _cgp_raw:
+    try:
+        _cgp = json.loads(_cgp_raw)
+        if isinstance(_cgp, dict):
+            _parsed = {str(k): int(v) for k, v in _cgp.items() if int(v) > 0}
+            if _parsed:
+                CATEGORY_GB_PRICES = _parsed
+    except (ValueError, TypeError):
+        log.warning("CATEGORY_GB_PRICES is not valid JSON; using defaults")
 
 
 def price_per_gb(svc: str) -> int:
