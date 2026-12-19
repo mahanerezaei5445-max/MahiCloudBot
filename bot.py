@@ -3173,6 +3173,66 @@ async def show_tutorial_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 # ---------------------------- دسته‌های پلن ----------------------------
 # ترتیب نمایش: Limitless ← Premium ← Lite. توضیح‌ها رو می‌تونی همین‌جا عوض کنی.
+# ---- Limitless: صفحه‌ی انتخاب مدت (۱ کاربر، سقف حجم، قیمت خطی هر ۳۰ روز) ----
+LIMITLESS_GB = 140            # سقف حجم هر دوره؛ با قیمت ۴۲۰ هزار تومان تا ۱۴۰ گیگ سودده است
+LIMITLESS_PRICE_30D = 420000  # قیمت ۳۰ روز برای ۱ کاربر
+LIMITLESS_STEP_DAYS = 30
+LIMITLESS_MAX_DAYS = 360
+LIMITLESS_MAX_USERS = 4
+
+
+def _limitless_users(context: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        u = int(context.user_data.get("lim_users") or 1)
+    except (TypeError, ValueError):
+        u = 1
+    return min(LIMITLESS_MAX_USERS, max(1, u))
+
+
+def _limitless_days(context: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        d = int(context.user_data.get("lim_days") or LIMITLESS_STEP_DAYS)
+    except (TypeError, ValueError):
+        d = LIMITLESS_STEP_DAYS
+    return min(LIMITLESS_MAX_DAYS, max(LIMITLESS_STEP_DAYS, d))
+
+
+def _limitless_price(days: int, users: int = 1) -> int:
+    return int(round(LIMITLESS_PRICE_30D * users * days / LIMITLESS_STEP_DAYS))
+
+
+def limitless_text(days: int, users: int = 1) -> str:
+    return (
+        f"♾ <b>Limitless</b>\n"
+        f"{SEP}\n"
+        f"💾 حجم: <b>{LIMITLESS_GB * users:,} گیگ</b> (سقف هر کاربر {LIMITLESS_GB:,} گیگ)\n"
+        f"🕒 زمان: <b>{days} روز</b>\n"
+        f"👥 محدودیت کاربر: <b>{users} کاربر</b>\n"
+        f"{SEP}\n"
+        f"💵 مبلغ: <b>{_limitless_price(days, users):,} تومان</b>\n"
+        f"{SEP}\n"
+        "👇 مدت و تعداد کاربر را تنظیم کن و تایید بزن."
+    )
+
+
+def limitless_keyboard(days: int, users: int = 1) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("➕ افزایش", callback_data="lim:d+"),
+            InlineKeyboardButton(f"🕒 {days} روز", callback_data="lim:noop"),
+            InlineKeyboardButton("➖ کاهش", callback_data="lim:d-"),
+        ],
+        [
+            InlineKeyboardButton("➕ افزایش", callback_data="lim:u+"),
+            InlineKeyboardButton(f"👥 {users} کاربر", callback_data="lim:noop"),
+            InlineKeyboardButton("➖ کاهش", callback_data="lim:u-"),
+        ],
+        [InlineKeyboardButton("✅ تایید", callback_data="lim:ok")],
+        [InlineKeyboardButton("◀️ همه‌ی دسته‌ها", callback_data="cat:back")],
+        _home_row(),
+    ])
+
+
 PLAN_CATEGORIES: list[tuple[str, str, str]] = [
     ("limitless", "♾ Limitless", "پلن‌های حجم بالا برای کاربرهایی که حجم زیاد لازم دارن."),
     ("premium", "💎 Premium", "همه‌ی امکانات کامل، برای استفاده‌ی مداوم."),
@@ -3216,7 +3276,8 @@ def categories_with_plans() -> list[tuple[str, str, str, int]]:
     out = []
     for key, title, desc in PLAN_CATEGORIES:
         count = len(list_active_plans_by_category(key))
-        if count:
+        # دسته‌هایی که کیپد قیمت اختصاصی دارند (Premium و Lite) حتی بدون پلن نشان داده می‌شوند
+        if count or key in CATEGORY_GB_PRICES or key == "limitless":
             out.append((key, title, desc, count))
     return out
 
@@ -3224,7 +3285,13 @@ def categories_with_plans() -> list[tuple[str, str, str, int]]:
 def categories_inline_keyboard() -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for key, title, _desc, count in categories_with_plans():
-        rows.append([InlineKeyboardButton(f"{title} ({count} پلن)", callback_data=f"cat:{key}")])
+        if key == "limitless" and not count:
+            label = f"{title}  ·  از {LIMITLESS_PRICE_30D:,} تومان"
+        elif count:
+            label = f"{title} ({count} پلن)"
+        else:
+            label = f"{title}  ·  هر گیگ {CATEGORY_GB_PRICES[key]:,} تومان"
+        rows.append([InlineKeyboardButton(label, callback_data=f"cat:{key}")])
     rows.append([InlineKeyboardButton("🧩 حجم دلخواه", callback_data="gb_start:new")])
     rows.append([InlineKeyboardButton("🤔 کدوم پلن برای من مناسبه؟", callback_data="quiz:start")])
     rows.append(_home_row())
@@ -4452,12 +4519,51 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await show_plans_menu(update, context, mode="buy")
         return
 
+    if data.startswith("lim:"):
+        action = data.split(":", 1)[1]
+        if action == "noop":
+            return
+        days = _limitless_days(context)
+        users = _limitless_users(context)
+        if action == "d+":
+            days = min(LIMITLESS_MAX_DAYS, days + LIMITLESS_STEP_DAYS)
+        elif action == "d-":
+            days = max(LIMITLESS_STEP_DAYS, days - LIMITLESS_STEP_DAYS)
+        elif action == "u+":
+            users = min(LIMITLESS_MAX_USERS, users + 1)
+        elif action == "u-":
+            users = max(1, users - 1)
+        elif action == "ok":
+            custom_plan = {
+                "id": 0,
+                "name": f"Limitless {users} کاربر {days} روزه",
+                "days": days,
+                "gb": LIMITLESS_GB * users,
+                "price": _limitless_price(days, users),
+            }
+            await _send_order_summary(update, context, user_id, custom_plan, mode="new", target_uid="", svc="vpn")
+            return
+        context.user_data["lim_days"] = days
+        context.user_data["lim_users"] = users
+        try:
+            await q.edit_message_text(limitless_text(days, users), reply_markup=limitless_keyboard(days, users), parse_mode=ParseMode.HTML)
+        except TelegramError:
+            pass
+        return
+
     if data.startswith("cat:"):
         key = data.split(":", 1)[1]
         if key not in PLAN_CATEGORY_KEYS:
             return
         if key in CATEGORY_GB_PRICES:
             await open_custom_gb_keypad(update, context, mode="new", svc=f"vpn:{key}")
+            return
+        if key == "limitless":
+            days = LIMITLESS_STEP_DAYS
+            users = 1
+            context.user_data["lim_days"] = days
+            context.user_data["lim_users"] = users
+            await q.message.reply_text(limitless_text(days, users), reply_markup=limitless_keyboard(days, users), parse_mode=ParseMode.HTML)
             return
         info = next((t for t in PLAN_CATEGORIES if t[0] == key), None)
         plans_here = list_active_plans_by_category(key)
