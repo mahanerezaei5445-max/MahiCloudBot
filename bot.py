@@ -159,7 +159,7 @@ def _env_int(name: str, default: int) -> int:
 ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
 # قیمت هر گیگ به تفکیک دسته: دکمه‌ی Premium و Lite کیپد را با این قیمت باز می‌کنند
-CATEGORY_GB_PRICES: dict[str, int] = {"lite": 5000, "premium": 8000}
+CATEGORY_GB_PRICES: dict[str, int] = {"lite": 6000, "premium": 8000}
 _cgp_raw = (os.getenv("CATEGORY_GB_PRICES", "") or "").strip()
 if _cgp_raw:
     try:
