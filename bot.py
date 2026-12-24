@@ -159,7 +159,7 @@ def _env_int(name: str, default: int) -> int:
 ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
 # قیمت هر گیگ به تفکیک دسته: دکمه‌ی Premium و Lite کیپد را با این قیمت باز می‌کنند
-CATEGORY_GB_PRICES: dict[str, int] = {"lite": 6000, "premium": 10000}
+CATEGORY_GB_PRICES: dict[str, int] = {"lite": 4000, "premium": 8000}
 _cgp_raw = (os.getenv("CATEGORY_GB_PRICES", "") or "").strip()
 if _cgp_raw:
     try:
@@ -181,6 +181,38 @@ def category_gb_price(cat: str) -> int:
     except (ValueError, TypeError):
         pass
     return CATEGORY_GB_PRICES.get(cat, PRICE_PER_GB)
+
+
+# ---------------- انتخاب لوکیشن تک‌لوکیشن (Lite) ----------------
+# پیش‌فرض خاموش است تا وقتی کلید لوکیشن پنل مشخص نشده، ترکیه فروخته نشه.
+LITE_TURKEY_ENABLED = (os.getenv("LITE_TURKEY_ENABLED", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
+# نام فیلدی که لوکیشن را به پنل می‌فرستد و مقدارهایش (قابل تنظیم با env)
+LOCATION_PAYLOAD_KEY = (os.getenv("LOCATION_PAYLOAD_KEY", "location") or "location").strip()
+LOCATION_VALUES: dict[str, str] = {"de": "de", "tr": "tr"}
+try:
+    _loc_env = json.loads(os.getenv("LOCATION_VALUES", "") or "{}")
+    if isinstance(_loc_env, dict) and _loc_env:
+        LOCATION_VALUES = {str(k): str(v) for k, v in _loc_env.items()}
+except (ValueError, TypeError):
+    pass
+LOCATION_LABELS: dict[str, str] = {"de": "🇩🇪 آلمان", "tr": "🇹🇷 ترکیه"}
+_ORDER_LOC_READY = False
+
+
+def _ensure_order_location_col() -> None:
+    global _ORDER_LOC_READY
+    if _ORDER_LOC_READY:
+        return
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+            if "location" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN location TEXT NOT NULL DEFAULT ''")
+                conn.commit()
+            _ORDER_LOC_READY = True
+        finally:
+            conn.close()
 
 
 def price_per_gb(svc: str) -> int:
@@ -460,6 +492,40 @@ def _lookup_uid_ref(context: ContextTypes.DEFAULT_TYPE, user_id: int, token: str
     return full_uid if resolve_user_service_uid(user_id, full_uid) else ""
 
 
+def get_service_link(user_id: int, panel_uid: str) -> str:
+    """لینک اتصال یک سرویس کاربر را از جدول سرویس‌ها (یا سفارش‌ها) می‌خواند."""
+    try:
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT config_link FROM services WHERE user_id = ? AND panel_uid = ? "
+                    "AND config_link != '' LIMIT 1",
+                    (user_id, panel_uid),
+                ).fetchone()
+                if not row:
+                    row = conn.execute(
+                        "SELECT config_link FROM orders WHERE user_id = ? AND panel_uid = ? "
+                        "AND config_link != '' ORDER BY id DESC LIMIT 1",
+                        (user_id, panel_uid),
+                    ).fetchone()
+                return str(row["config_link"]) if row else ""
+            finally:
+                conn.close()
+    except sqlite3.Error:
+        return ""
+
+
+def copy_link_markup(panel_uid: str, link: str) -> InlineKeyboardMarkup | None:
+    """دکمه‌ی «کپی لینک اتصال» زیر پیام تحویل سرویس."""
+    if not link or not panel_uid:
+        return None
+    data = f"cpl:{panel_uid}"
+    if len(data.encode("utf-8")) > 64:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📋 کپی لینک اتصال", callback_data=data)]])
+
+
 # ------------------------------------------------------------------
 # دیتابیس (SQLite)
 # ------------------------------------------------------------------
@@ -731,12 +797,13 @@ def create_order(
     svc: str = "vpn",
 ) -> int:
     svc = str(svc or "vpn").split(":", 1)[0]
+    _ensure_order_location_col()
     with _DB_LOCK:
         conn = _connect()
         try:
             cur = conn.execute(
                 "INSERT INTO orders (user_id, plan_id, plan_name, gb, days, amount, status, mode, "
-                "target_panel_uid, created_at, svc) VALUES (?, ?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?, ?, ?)",
+                "target_panel_uid, created_at, svc, location) VALUES (?, ?, ?, ?, ?, ?, 'awaiting_receipt', ?, ?, ?, ?, ?)",
                 (
                     user_id,
                     _to_non_neg_int(plan_data.get("id"), 0),
@@ -748,6 +815,7 @@ def create_order(
                     target_panel_uid or "",
                     int(time.time()),
                     svc if svc in SERVICE_LABELS else "vpn",
+                    str(plan_data.get("location") or ""),
                 ),
             )
             conn.commit()
@@ -1008,7 +1076,10 @@ async def claim_referral_gift(context: ContextTypes.DEFAULT_TYPE, user_id: int) 
         else:
             lines.append("ℹ️ لینک سرویس ثبت شد. اگه لینک رو پیدا نکردی، با پشتیبانی هماهنگ کن.")
         try:
-            await context.bot.send_message(chat_id=user_id, text="\n".join(lines), parse_mode=ParseMode.HTML)
+            await context.bot.send_message(
+                chat_id=user_id, text="\n".join(lines), parse_mode=ParseMode.HTML,
+                reply_markup=copy_link_markup(panel_uid or "", link or ""),
+            )
         except TelegramError as exc:
             log.warning("Could not DM referral gift to %s: %s", user_id, exc)
         return True, ""
@@ -1481,6 +1552,9 @@ async def provision_or_renew_panel_service(order: dict[str, Any]) -> tuple[bool,
         "tags": ["telegram"],
     }
     payload.update(PANEL_EXTRA_PAYLOAD)
+    _loc = str(order.get("location") or "")
+    if LITE_TURKEY_ENABLED and _loc in LOCATION_VALUES:
+        payload[LOCATION_PAYLOAD_KEY] = LOCATION_VALUES[_loc]
     # Idempotency-Key: اگر درخواست تکرار شود، پنل کاربر دوباره نمی‌سازد
     ok_post, _, data_post, err_detail = await _panel_request(
         "POST",
@@ -2361,7 +2435,10 @@ async def _create_free_test(msg: Any, user: Any) -> None:
     if link:
         lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
     lines.append("🛒 برای خرید حجم بیشتر، از «خرید سرویس» استفاده کن.")
-    await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await msg.reply_text(
+        "\n".join(lines), parse_mode=ParseMode.HTML,
+        reply_markup=copy_link_markup(panel_uid or "", link or ""),
+    )
 
 
 # ---------------------------- بازی تاس ----------------------------
@@ -2475,7 +2552,10 @@ async def dice_game(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ]
         if link:
             lines.append(f"🔗 لینک اشتراک / کانفیگ:\n<code>{_esc(link)}</code>")
-        await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await msg.reply_text(
+            "\n".join(lines), parse_mode=ParseMode.HTML,
+            reply_markup=copy_link_markup(panel_uid or "", link or ""),
+        )
     finally:
         _DICE_BUSY.discard(user.id)
 
@@ -2538,6 +2618,7 @@ async def _fulfill_order_on_panel(context: ContextTypes.DEFAULT_TYPE, order_id: 
                 chat_id=target_chat_id,
                 text="\n".join(msg_lines),
                 parse_mode=ParseMode.HTML,
+                reply_markup=copy_link_markup(panel_uid or "", link or ""),
             )
         except TelegramError as exc:
             log.warning("Failed to DM user %s for order %s: %s", target_chat_id, order_id, exc)
@@ -3273,9 +3354,9 @@ def limitless_keyboard(days: int, users: int = 1) -> InlineKeyboardMarkup:
 
 
 PLAN_CATEGORIES: list[tuple[str, str, str]] = [
-    ("limitless", "♾ Limitless", "پلن‌های حجم بالا برای کاربرهایی که حجم زیاد لازم دارن."),
-    ("premium", "💎 Premium", "نسخه‌ی کامل با چند لوکیشن، مناسب بازی، هوش مصنوعی و استفاده‌ی روزمره."),
-    ("lite", "⚡ Lite", "نسخه‌ی اقتصادی روی تک لوکیشن آلمان، مناسب پیام‌رسان، مرور و تماشای ویدیو."),
+    ("limitless", "♾ Limitless · تک یا مولتی لوکیشن", "حجم بالا برای یک کاربر، با انتخاب تک لوکیشن یا مولتی لوکیشن."),
+    ("premium", "💎 Premium · مولتی لوکیشن", "چند کشور در دسترس است و می‌تونی کشور مورد نیازت رو انتخاب کنی. مناسب بازی، هوش مصنوعی و کسانی که کشور متفاوت لازم دارن."),
+    ("lite", "⚡ Lite · تک لوکیشن", "فقط یک کشور (آلمان) در دسترس است. اقتصادی‌ترین گزینه، مناسب پیام‌رسان، مرور و تماشای ویدیو."),
 ]
 PLAN_CATEGORY_KEYS = {k for k, _, _ in PLAN_CATEGORIES}
 # ویژگی‌های هر دسته (هر خط یک تیک). متن‌ها رو اینجا عوض کن.
@@ -3288,6 +3369,9 @@ PLAN_CATEGORY_FEATURES: dict[str, list[str]] = {
 
 def _category_block(key: str, title: str, desc: str) -> str:
     feats = PLAN_CATEGORY_FEATURES.get(key, [])
+    if key == "lite" and LITE_TURKEY_ENABLED:
+        desc = "دو تک‌لوکیشن در دسترس است: آلمان یا ترکیه. اقتصادی‌ترین گزینه، مناسب پیام‌رسان، مرور و تماشای ویدیو."
+        feats = ["تک لوکیشن (آلمان یا ترکیه)", "مناسب پیام‌رسان، مرور و تماشای ویدیو"]
     lines = [f"<b>{_esc(title)}</b>", f"<i>{_esc(desc)}</i>"]
     lines += [f"{ce('check', '✔️')} {_esc(f)}" for f in feats]
     return "\n".join(lines)
@@ -3425,6 +3509,22 @@ def admin_topup_keyboard(topup_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("❌ رد شارژ", callback_data=f"adm_top_no:{topup_id}"),
             ]
         ]
+    )
+
+
+async def show_lite_location_picker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.callback_query.message if update.callback_query else update.message
+    if not msg:
+        return
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(LOCATION_LABELS["de"], callback_data="liloc:de")],
+        [InlineKeyboardButton(LOCATION_LABELS["tr"], callback_data="liloc:tr")],
+        _home_row(),
+    ])
+    await msg.reply_text(
+        "⚡ <b>Lite · تک لوکیشن</b>\nلوکیشن موردنظرت رو انتخاب کن 👇",
+        reply_markup=kb,
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -3660,6 +3760,7 @@ async def begin_custom_gb_order(
     mode: str = "new",
     target_uid: str = "",
     svc: str = "vpn",
+    location: str = "",
 ) -> None:
     user = update.effective_user
     if not user:
@@ -3668,12 +3769,14 @@ async def begin_custom_gb_order(
         if update.callback_query and update.callback_query.message:
             await update.callback_query.message.reply_text("⚠️ اول حجم رو با دکمه‌های عددی وارد کن.")
         return
+    loc_suffix = f" ({LOCATION_LABELS[location]})" if location in LOCATION_LABELS else ""
     custom_plan = {
         "id": 0,
-        "name": f"سرویس حجمی {gb_amount:,} گیگ",
+        "name": f"سرویس حجمی {gb_amount:,} گیگ{loc_suffix}",
         "days": 0,
         "gb": gb_amount,
         "price": gb_amount * price_per_gb(svc),
+        "location": location,
     }
     await _send_order_summary(update, context, user.id, custom_plan, mode=mode, target_uid=target_uid, svc=svc)
 
@@ -4717,7 +4820,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         mode = str(context.user_data.get("gb_mode") or "new")
         target_uid = str(context.user_data.get("gb_target_uid") or "")
         svc = str(context.user_data.get("gb_svc") or "vpn")
-        await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid, svc=svc)
+        loc = ""
+        if LITE_TURKEY_ENABLED and svc == "vpn:lite":
+            loc = str(context.user_data.get("lite_loc") or "de")
+        await begin_custom_gb_order(update, context, gb_val, mode=mode, target_uid=target_uid, svc=svc, location=loc)
         return
 
     if data == "acc:help":
@@ -4798,9 +4904,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             pass
         return
 
+    if data.startswith("liloc:"):
+        loc = data.split(":", 1)[1]
+        if LITE_TURKEY_ENABLED and loc in LOCATION_LABELS:
+            context.user_data["lite_loc"] = loc
+            await open_custom_gb_keypad(update, context, mode="new", svc="vpn:lite")
+        return
+
     if data.startswith("cat:"):
         key = data.split(":", 1)[1]
         if key not in PLAN_CATEGORY_KEYS:
+            return
+        if key == "lite" and LITE_TURKEY_ENABLED:
+            await show_lite_location_picker(update, context)
             return
         if key in CATEGORY_GB_PRICES:
             await open_custom_gb_keypad(update, context, mode="new", svc=f"vpn:{key}")
@@ -4838,6 +4954,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         plan_id = _to_pos_int(data.split(":", 1)[1])
         if plan_id is not None:
             await begin_buy(update, context, plan_id, mode="new")
+        return
+
+    if data.startswith("cpl:"):
+        puid = data.split(":", 1)[1].strip()
+        link = get_service_link(user_id, puid) if puid else ""
+        if link:
+            await q.message.reply_text(
+                "📋 لینک اتصال (برای کپی، روی متن بزن):\n<code>" + _esc(link) + "</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await q.message.reply_text("❌ لینک این سرویس پیدا نشد. با پشتیبانی هماهنگ کن.")
         return
 
     if data.startswith("svc_usage:"):
