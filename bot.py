@@ -159,7 +159,7 @@ def _env_int(name: str, default: int) -> int:
 ADMIN_IDS: list[int] = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 PRICE_PER_GB = _env_int("PRICE_PER_GB", 1500)
 # قیمت هر گیگ به تفکیک دسته: دکمه‌ی Premium و Lite کیپد را با این قیمت باز می‌کنند
-CATEGORY_GB_PRICES: dict[str, int] = {"lite": 6000, "premium": 8000}
+CATEGORY_GB_PRICES: dict[str, int] = {"lite": 6000, "premium": 10000}
 _cgp_raw = (os.getenv("CATEGORY_GB_PRICES", "") or "").strip()
 if _cgp_raw:
     try:
@@ -172,11 +172,22 @@ if _cgp_raw:
         log.warning("CATEGORY_GB_PRICES is not valid JSON; using defaults")
 
 
+def category_gb_price(cat: str) -> int:
+    """قیمت هر گیگ یک دسته: اول تنظیم ادمین (/gbprice)، بعد مقدار پیش‌فرض/محیطی."""
+    try:
+        raw = get_setting(f"gb_price:{cat}", "")
+        if raw and int(raw) > 0:
+            return int(raw)
+    except (ValueError, TypeError):
+        pass
+    return CATEGORY_GB_PRICES.get(cat, PRICE_PER_GB)
+
+
 def price_per_gb(svc: str) -> int:
     if ":" in str(svc):
         cat = str(svc).split(":", 1)[1]
         if cat in CATEGORY_GB_PRICES:
-            return CATEGORY_GB_PRICES[cat]
+            return category_gb_price(cat)
     return PRICE_PER_GB
 
 
@@ -186,6 +197,7 @@ MIN_TOPUP = _env_int("MIN_TOPUP", 10000)
 CARD_NUMBER = os.getenv("CARD_NUMBER", "0000-0000-0000-0000")
 CARD_HOLDER = os.getenv("CARD_HOLDER", "نام صاحب کارت")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@support")
+SUPPORT_CHAT_ID = _env_int("SUPPORT_CHAT_ID", 0)
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
 # ------------------------------------------------------------------
@@ -2103,20 +2115,33 @@ INACTIVE_TEXT = (
 async def _inactive_check_once(bot: Any) -> int:
     username = str(getattr(bot, "username", "") or "")
     cutoff = int(time.time()) - INACTIVE_DAYS * 86400
+    now = int(time.time())
     with _DB_LOCK:
         conn = _connect()
         try:
-            rows = conn.execute(
-                "SELECT u.user_id, u.name, u.created_at, "
-                "(SELECT MAX(o.created_at) FROM orders o WHERE o.user_id = u.user_id AND o.status = 'completed') AS last_buy "
-                "FROM users u"
-            ).fetchall()
-            rows = [dict(r) for r in rows]
+            rows = [dict(r) for r in conn.execute(
+                "SELECT user_id, name, created_at FROM users"
+            ).fetchall()]
+            # آخرین سفارش تکمیل‌شده‌ی هر کاربر (ردیف‌ها به ترتیب id؛ آخری برنده است)
+            latest: dict[int, dict[str, Any]] = {}
+            for o in conn.execute(
+                "SELECT user_id, created_at, COALESCE(days, 30) AS days FROM orders "
+                "WHERE status = 'completed' ORDER BY id"
+            ).fetchall():
+                latest[int(o["user_id"])] = dict(o)
         finally:
             conn.close()
     sent = 0
     for r in rows:
-        last_ts = int(r["last_buy"] or r["created_at"] or 0)
+        uid = int(r["user_id"])
+        lo = latest.get(uid)
+        if lo:
+            expiry = int(lo["created_at"] or 0) + int(lo["days"]) * 86400
+            if expiry > now:
+                continue  # اشتراک فعال دارد؛ پیام یادآوری نمی‌رود
+            last_ts = expiry  # شمارش از تاریخ اتمام اشتراک
+        else:
+            last_ts = int(r["created_at"] or 0)  # هیچ خریدی نداشته؛ از روز ورود
         if last_ts <= 0 or last_ts > cutoff:
             continue
         key = f"inactive_sent:{r['user_id']}"
@@ -2672,8 +2697,8 @@ def render_custom_gb_invoice(digits: str, mode: str = "new", target_uid: str = "
         f"{SEP}\n"
         f"🔌 نوع سرویس: <b>{svc_label}</b>\n"
         f"💾 حجم: <b>{gb_display}</b>\n"
-        "🕒 زمان: <b>نامحدود</b>\n"
-        "👥 کاربر: <b>نامحدود</b>\n"
+        "🕒 زمان: <b>تا اتمام حجم</b>\n"
+        "👥 کاربر: <b>بدون محدودیت</b>\n"
         f"{SEP}\n"
         f"💵 مبلغ: <b>{amount_display}</b>\n"
         f"🏷 هر گیگ: <b>{price_per_gb(svc):,} تومان</b>\n"
@@ -3183,7 +3208,7 @@ async def show_tutorial_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ترتیب نمایش: Limitless ← Premium ← Lite. توضیح‌ها رو می‌تونی همین‌جا عوض کنی.
 # ---- Limitless: صفحه‌ی انتخاب مدت (۱ کاربر، سقف حجم، قیمت خطی هر ۳۰ روز) ----
 LIMITLESS_GB = 140            # سقف حجم هر دوره؛ با قیمت ۴۲۰ هزار تومان تا ۱۴۰ گیگ سودده است
-LIMITLESS_PRICE_30D = 420000  # قیمت ۳۰ روز برای ۱ کاربر
+LIMITLESS_PRICE_30D = 430000  # قیمت ۳۰ روز برای ۱ کاربر
 LIMITLESS_STEP_DAYS = 30
 LIMITLESS_MAX_DAYS = 360
 LIMITLESS_MAX_USERS = 4
@@ -3249,15 +3274,15 @@ def limitless_keyboard(days: int, users: int = 1) -> InlineKeyboardMarkup:
 
 PLAN_CATEGORIES: list[tuple[str, str, str]] = [
     ("limitless", "♾ Limitless", "پلن‌های حجم بالا برای کاربرهایی که حجم زیاد لازم دارن."),
-    ("premium", "💎 Premium", "همه‌ی امکانات کامل، برای استفاده‌ی مداوم."),
-    ("lite", "⚡ Lite", "نسخه‌ی اقتصادی برای استفاده‌ی روزمره."),
+    ("premium", "💎 Premium", "نسخه‌ی کامل با چند لوکیشن، مناسب بازی، هوش مصنوعی و استفاده‌ی روزمره."),
+    ("lite", "⚡ Lite", "نسخه‌ی اقتصادی روی تک لوکیشن آلمان، مناسب پیام‌رسان، مرور و تماشای ویدیو."),
 ]
 PLAN_CATEGORY_KEYS = {k for k, _, _ in PLAN_CATEGORIES}
 # ویژگی‌های هر دسته (هر خط یک تیک). متن‌ها رو اینجا عوض کن.
 PLAN_CATEGORY_FEATURES: dict[str, list[str]] = {
-    "limitless": ["حجم بالا برای مصرف سنگین", "مناسب بازی، دانلود و کار روزانه", "انتخاب لوکیشن‌های متنوع"],
-    "premium": ["اتصال پایدار و مناسب بازی", "مناسب هوش مصنوعی و امور روزمره", "انتخاب لوکیشن‌های متنوع"],
-    "lite": ["مناسب پیام‌رسان، مرور و تماشای ویدیو", "اتصال پایدار برای استفاده‌ی روزمره"],
+    "limitless": ["حجم بالا برای مصرف سنگین", "مناسب بازی، دانلود و کار روزانه", "تک لوکیشن یا مولتی لوکیشن"],
+    "premium": ["مولتی لوکیشن (چند کشور)", "مناسب بازی و هوش مصنوعی", "انتخاب لوکیشن‌های متنوع"],
+    "lite": ["تک لوکیشن (آلمان)", "مناسب پیام‌رسان، مرور و تماشای ویدیو"],
 }
 
 
@@ -3270,7 +3295,13 @@ def _category_block(key: str, title: str, desc: str) -> str:
 
 def categories_menu_text() -> str:
     blocks = [_category_block(k, t, d) for k, t, d, _count in categories_with_plans()]
-    return f"🛒 <b>خرید سرویس</b>\n{SEP}\n" + f"\n\n".join(blocks) + "\n\n👇 یکی از دسته‌ها رو انتخاب کن"
+    return (
+        f"🛒 <b>خرید سرویس</b>\n"
+        f"{SEP}\n"
+        "هر دسته امکانات خودش رو داره؛ مقایسه کن و انتخاب کن.\n\n"
+        + "\n\n".join(blocks)
+        + f"\n{SEP}\n👇 یکی از دسته‌ها رو انتخاب کن"
+    )
 
 
 def list_active_plans_by_category(category: str) -> list[dict[str, Any]]:
@@ -3304,7 +3335,7 @@ def categories_inline_keyboard() -> InlineKeyboardMarkup:
         elif count:
             label = f"{title} ({count} پلن)"
         else:
-            label = f"{title}  ·  هر گیگ {CATEGORY_GB_PRICES[key]:,} تومان"
+            label = f"{title}  ·  هر گیگ {category_gb_price(key):,} تومان"
         rows.append([InlineKeyboardButton(label, callback_data=f"cat:{key}")])
     rows.append([InlineKeyboardButton("🧩 حجم دلخواه", callback_data="gb_start:new")])
     rows.append([InlineKeyboardButton("🤔 کدوم پلن برای من مناسبه؟", callback_data="quiz:start")])
@@ -3482,7 +3513,7 @@ async def show_my_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     shown = services[:10]
     usages = await asyncio.gather(*(fetch_service_usage(str(s["panel_uid"])) for s in shown))
-    lines = ["📱 <b>سرویس‌های من</b>", SEP]
+    lines = ["📱 <b>سرویس‌های من</b>", SEP, f"🔢 تعداد سرویس‌های فعال: <b>{len(services)}</b>", ""]
     buttons: list[list[InlineKeyboardButton]] = []
     for idx, (s, usage) in enumerate(zip(shown, usages), start=1):
         lines.append(f"{idx}. <b>{_esc(s['service_name'])}</b>")
@@ -4303,6 +4334,196 @@ async def user_sub_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text(chunk, parse_mode=ParseMode.HTML)
 
 
+
+# ---------- هشدار استفاده‌ی بیش از حد از سرویس نامحدود ----------
+# سقف اتصال همزمان برای سرویس‌های Limitless (طبق پلن: ۱ کاربر)
+LIMITLESS_MAX_CONNECTIONS = 1
+USAGE_WARN_TEXT = (
+    "⚠️ <b>هشدار استفاده</b>\n\n"
+    "سرویس نامحدود شما برای <b>{limit} کاربر</b> است و اتصال همزمان بیش از {limit} دستگاه ثبت شده.\n"
+    "لطفاً فقط با همان تعداد کاربر استفاده کنید.\n\n"
+    "اگه در این مورد سؤال داری، با پشتیبانی در ارتباط باشید."
+)
+USAGE_LIMIT_TEXT = (
+    "🔒 <b>سرور شما قفل شد</b>\n\n"
+    "به‌دلیل استفاده‌ی بیش از حد از سرویس نامحدود (بیش از {limit} کاربر خریداری‌شده) و تکرار هشدار، "
+    "سرویس شما محدود شده است.\n\n"
+    "برای بررسی و باز شدن دوباره‌ی سرور، با پشتیبانی در ارتباط باشید."
+)
+
+
+def _usage_strike_key(user_id: int, panel_uid: str) -> str:
+    return f"usage_strike:{user_id}:{panel_uid}"
+
+
+def limitless_user_limit(panel_uid: str) -> int:
+    """تعداد کاربر خریداری‌شده برای یک سرویس Limitless را از سفارش می‌خواند.
+    اگر پیدا نشد، سقف پیش‌فرض (۱ کاربر) برمی‌گردد."""
+    row = None
+    try:
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                row = conn.execute(
+                    "SELECT plan_name FROM orders WHERE panel_uid = ? AND plan_name LIKE 'Limitless%' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (panel_uid,),
+                ).fetchone()
+            finally:
+                conn.close()
+    except sqlite3.Error as exc:
+        log.warning("limitless_user_limit db error: %s", exc)
+    if not row:
+        return LIMITLESS_MAX_CONNECTIONS
+    m = re.search(r"Limitless\s+(\d+)\s+کاربر", str(row["plan_name"]))
+    if not m:
+        return LIMITLESS_MAX_CONNECTIONS
+    return max(1, int(m.group(1)))
+
+
+async def apply_usage_warning(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    panel_uid: str,
+    connections: int,
+) -> str:
+    """
+    اگر تعداد اتصال‌ها از سقف بیشتر باشد، اخطار می‌دهد.
+    بار اول: پیام هشدار به کاربر.
+    بار دوم به بعد: پیام محدودیت به کاربر و اطلاع به ادمین‌ها.
+    خروجی: "ok" | "warned" | "limited"
+    خود بستن سرویس در پنل انجام نمی‌شود؛ تا وقتی API پنل تأیید نشده، ادمین باید دستی اقدام کند.
+    """
+    limit = limitless_user_limit(panel_uid)
+    if connections <= limit:
+        return "ok"
+    key = _usage_strike_key(user_id, panel_uid)
+    try:
+        strikes = int(get_setting(key, "0") or "0") + 1
+    except ValueError:
+        strikes = 1
+    set_setting(key, str(strikes))
+
+    if strikes == 1:
+        text, result = USAGE_WARN_TEXT.format(limit=limit), "warned"
+    else:
+        text, result = USAGE_LIMIT_TEXT.format(limit=limit), "limited"
+        support_targets = [SUPPORT_CHAT_ID] if SUPPORT_CHAT_ID else list(ADMIN_IDS)
+        support_text = (
+            f"🔒 سرور کاربر {user_id} (شناسه‌ی سرویس: {panel_uid}، خریداری‌شده: {limit} کاربر) "
+            f"به‌دلیل استفاده‌ی بیش از حد ({connections} اتصال، هشدار بار {strikes}) قفل شد.\n"
+            "سرور را از پنل قفل کن. وقتی کاربر به پشتیبانی پیام داد و موضوع حل شد، "
+            "دکمه‌ی زیر را بزن تا سرور دوباره در دسترس کاربر قرار بگیرد."
+        )
+        unlock_kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔓 باز کردن قفل", callback_data=f"ulk:{user_id}:{panel_uid}")]]
+        )
+        for target in support_targets:
+            try:
+                await context.bot.send_message(chat_id=target, text=support_text, reply_markup=unlock_kb)
+            except TelegramError as exc:
+                log.warning("usage support notify failed: %s", exc)
+    try:
+        await context.bot.send_message(chat_id=user_id, text=text, parse_mode=ParseMode.HTML)
+    except TelegramError as exc:
+        log.warning("usage warning send failed for %s: %s", user_id, exc)
+    return result
+
+
+async def usage_warn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/usagewarn <user_id> <panel_uid> <تعداد اتصال>  (فقط ادمین)"""
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    args = context.args or []
+    if len(args) != 3 or not args[0].isdigit() or not args[2].isdigit():
+        await update.message.reply_text(
+            "فرمت: /usagewarn آیدی_کاربر شناسه_سرویس تعداد_اتصال\n"
+            "مثال: /usagewarn 123456 abc123 2"
+        )
+        return
+    result = await apply_usage_warning(context, int(args[0]), args[1], int(args[2]))
+    labels = {
+        "ok": "تعداد اتصال در حد مجاز بود؛ هشداری ارسال نشد.",
+        "warned": "✅ هشدار اول ارسال شد.",
+        "limited": "🚫 هشدار تکراری بود؛ پیام محدودیت ارسال شد و ادمین‌ها مطلع شدند.",
+    }
+    await update.message.reply_text(labels.get(result, result))
+
+
+async def _usage_unlock(context: ContextTypes.DEFAULT_TYPE, target_uid: int, panel_uid: str) -> str:
+    """شمارنده را صفر و به کاربر خبر می‌دهد. خروجی: متن نتیجه برای ادمین."""
+    set_setting(_usage_strike_key(target_uid, panel_uid), "0")
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text=(
+                "✅ <b>سرور شما دوباره در دسترس قرار گرفت</b>\n\n"
+                "لطفاً فقط با تعداد کاربری که خریده‌اید استفاده کنید. "
+                "اگه سؤالی داری، با پشتیبانی در ارتباط باشید."
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+        return "✅ شمارنده صفر شد و پیام به کاربر ارسال شد. سرور را هم در پنل باز کن."
+    except TelegramError as exc:
+        log.warning("usage unlock notify failed: %s", exc)
+        return "⚠️ شمارنده صفر شد ولی ارسال پیام به کاربر ناموفق بود. سرور را هم در پنل باز کن."
+
+
+async def usage_restore_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/usagerestore <user_id> <panel_uid>  (فقط ادمین): شمارنده‌ی اخطار را صفر و به کاربر خبر می‌دهد."""
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    args = context.args or []
+    if len(args) != 2 or not args[0].isdigit():
+        await update.message.reply_text("فرمت: /usagerestore آیدی_کاربر شناسه_سرویس")
+        return
+    result = await _usage_unlock(context, int(args[0]), args[1])
+    await update.message.reply_text(result)
+
+
+async def gbprice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/gbprice  → نمایش قیمت‌ها
+    /gbprice lite 6000  → تغییر قیمت هر گیگ
+    /gbprice lite reset → برگشت به قیمت پیش‌فرض  (فقط ادمین)"""
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    if not is_admin(user.id):
+        await update.message.reply_text("این دستور مخصوص مدیران ربات است.")
+        return
+    args = [a.strip().lower() for a in (context.args or [])]
+    if not args:
+        lines = ["💲 <b>قیمت هر گیگ دسته‌ها</b>"]
+        for key in CATEGORY_GB_PRICES:
+            lines.append(f"• {key}: <b>{category_gb_price(key):,}</b> تومان")
+        lines.append("\nتغییر: <code>/gbprice lite 6000</code>")
+        lines.append("برگشت: <code>/gbprice lite reset</code>")
+        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        return
+    if len(args) != 2 or args[0] not in CATEGORY_GB_PRICES:
+        keys = " | ".join(CATEGORY_GB_PRICES)
+        await update.message.reply_text(f"فرمت: /gbprice دسته قیمت\nدسته‌ها: {keys}")
+        return
+    cat, value = args
+    if value == "reset":
+        set_setting(f"gb_price:{cat}", "")
+        await update.message.reply_text(f"✅ قیمت {cat} به پیش‌فرض ({CATEGORY_GB_PRICES[cat]:,} تومان) برگشت.")
+        return
+    if not value.isdigit() or int(value) <= 0:
+        await update.message.reply_text("قیمت باید عدد مثبت به تومان باشه. مثال: /gbprice lite 6000")
+        return
+    set_setting(f"gb_price:{cat}", str(int(value)))
+    await update.message.reply_text(f"✅ قیمت هر گیگ {cat} شد: {int(value):,} تومان")
+
+
 async def panel_test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.message:
@@ -4382,6 +4603,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     data = q.data or ""
     if not data:
+        return
+
+    if data.startswith("ulk:"):
+        if not is_admin(q.from_user.id):
+            return
+        parts = data.split(":", 2)
+        if len(parts) == 3 and parts[1].isdigit():
+            result = await _usage_unlock(context, int(parts[1]), parts[2])
+            try:
+                await q.edit_message_text(f"{q.message.text_html or q.message.text}\n\n{result}", parse_mode=ParseMode.HTML)
+            except TelegramError:
+                await q.message.reply_text(result)
         return
 
     if data == "free:test":
@@ -4836,6 +5069,8 @@ def main() -> None:
     app.add_handler(CommandHandler("giftcreate", gift_create_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("usersub", user_sub_cmd))
+    app.add_handler(CommandHandler("usagewarn", usage_warn_cmd))
+    app.add_handler(CommandHandler("usagerestore", usage_restore_cmd))
     app.add_handler(CommandHandler("maintenance", maintenance_cmd))
     app.add_handler(CommandHandler("backup", backup_cmd))
     app.add_handler(CommandHandler("stickeroff", stickeroff_cmd))
@@ -4843,6 +5078,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Sticker.ALL, sticker_capture))
     app.add_handler(CommandHandler("discount", discount_cmd))
     app.add_handler(CommandHandler("plancat", plancat_cmd))
+    app.add_handler(CommandHandler("gbprice", gbprice_cmd))
     app.add_handler(CommandHandler("plannew", plannew_cmd))
     app.add_handler(CommandHandler("emojiid", emojiid_cmd))
     app.add_handler(MessageHandler(filters.Entity("custom_emoji"), emoji_id_capture), group=-3)
